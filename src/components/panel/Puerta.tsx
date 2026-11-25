@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { CameraRotate, Scan, Stop } from '@phosphor-icons/react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
+import { Camera, CameraRotate, Scan, Stop } from '@phosphor-icons/react'
 import { GhostButton, PrimaryButton } from '@/components/panel/ui'
 import { api, errorMessage } from '@/lib/api'
 import type { Asistencia, Data } from '@/types/account'
@@ -146,6 +146,12 @@ export function Puerta({
   onCerrar: () => void
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const archivoRef = useRef<HTMLInputElement>(null)
+  const procesarRef = useRef<(imagen: CanvasImageSource & { width: number; height: number }) => Promise<void>>(
+    async () => undefined,
+  )
+  const [fotoPendiente, setFotoPendiente] = useState(false)
   const eventoRef = useRef(eventoId)
   const tokenRef = useRef(token)
   const entradaRef = useRef(onEntrada)
@@ -153,7 +159,7 @@ export function Puerta({
   const ocupado = useRef(false)
   const pausaHasta = useRef(0)
   const fallos = useRef(0)
-  const [mensaje, setMensaje] = useState('Encuadra el código completo. Si está en una pantalla, súbele el brillo.')
+  const [mensaje, setMensaje] = useState('Si la cédula está en una pantalla, usa Tomar foto.')
 
   eventoRef.current = eventoId
   tokenRef.current = token
@@ -203,6 +209,57 @@ export function Puerta({
       const reconocimiento = await worker.recognize(cuadro(video, 1600, false))
       const texto = (reconocimiento.data.text ?? '').trim()
       return texto ? texto.slice(0, 2000) : null
+    }
+
+    async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
+      const codigo = await textoDeCodigo(cuadro(imagen, 2400, true), true)
+      if (codigo) return codigo
+      const ventana = window as Window & { Tesseract?: { createWorker: (idioma: string) => Promise<Trabajador> } }
+      if (!ventana.Tesseract) {
+        await new Promise<void>((resolve, reject) => {
+          const script = document.createElement('script')
+          script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
+          script.onload = () => resolve()
+          script.onerror = () => reject(new Error('No se pudo cargar el lector de texto'))
+          document.head.appendChild(script)
+        })
+      }
+      if (!ventana.Tesseract) return null
+      if (!worker) {
+        worker = await ventana.Tesseract.createWorker('eng')
+        await worker.setParameters({ tessedit_pageseg_mode: '6' })
+      }
+      const reconocimiento = await worker.recognize(cuadro(imagen, 2400, false))
+      const texto = (reconocimiento.data.text ?? '').trim()
+      return texto && sirve(texto) ? texto.slice(0, 2000) : null
+    }
+
+    procesarRef.current = async (imagen) => {
+      if (ocupado.current) return
+      ocupado.current = true
+      pausaHasta.current = Date.now() + 12000
+      setMensaje('Leyendo la foto…')
+      try {
+        const texto = await leerImagen(imagen)
+        if (!activo) return
+        if (!texto) {
+          setMensaje('No se leyó. Toma otra foto, sin reflejo y con las tres líneas nítidas.')
+          return
+        }
+        await registrar(texto)
+        pausaHasta.current = Date.now() + 2200
+      } catch (cause) {
+        const texto = errorMessage(cause, 'No se pudo leer la cédula')
+        if (/ya ingresó/i.test(texto)) {
+          setMensaje('Esa persona ya ingresó.')
+          pausaHasta.current = Date.now() + 2200
+        } else {
+          estadoRef.current(texto, true)
+          setMensaje('No se leyó la foto. Intenta de nuevo.')
+        }
+      } finally {
+        ocupado.current = false
+      }
     }
 
     async function leer() {
@@ -282,6 +339,7 @@ export function Puerta({
           stream.getTracks().forEach((track) => track.stop())
           return
         }
+        streamRef.current = stream
         if (video) {
           video.srcObject = stream
           await video.play().catch(() => undefined)
@@ -300,7 +358,7 @@ export function Puerta({
         if (ajustes.length > 0) {
           await track.applyConstraints({ advanced: ajustes } as unknown as MediaTrackConstraints).catch(() => undefined)
         }
-        setMensaje('Encuadra el código completo. Si está en una pantalla, súbele el brillo.')
+        setMensaje('Si la cédula está en una pantalla, usa Tomar foto.')
         programar(60)
       } catch (cause) {
         if (activo) estadoRef.current(errorMessage(cause, 'No se pudo abrir la cámara.'), true)
@@ -309,12 +367,56 @@ export function Puerta({
 
     return () => {
       activo = false
+      procesarRef.current = async () => undefined
       window.clearTimeout(timer)
       void worker?.terminate()
       stream?.getTracks().forEach((track) => track.stop())
+      streamRef.current = null
       if (video) video.srcObject = null
     }
   }, [abierta, eventoId, token, facing])
+
+  async function tomarFoto() {
+    const track = streamRef.current?.getVideoTracks()[0]
+    const Captura = (window as Window & {
+      ImageCapture?: new (pista: MediaStreamTrack) => { takePhoto: () => Promise<Blob> }
+    }).ImageCapture
+    if (track && Captura) {
+      setFotoPendiente(true)
+      try {
+        const blob = await new Captura(track).takePhoto()
+        const bitmap = await createImageBitmap(blob)
+        try {
+          await procesarRef.current(bitmap)
+        } finally {
+          bitmap.close()
+        }
+      } catch {
+        archivoRef.current?.click()
+      } finally {
+        setFotoPendiente(false)
+      }
+      return
+    }
+    archivoRef.current?.click()
+  }
+
+  async function alElegirFoto(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setFotoPendiente(true)
+    try {
+      const bitmap = await createImageBitmap(file)
+      try {
+        await procesarRef.current(bitmap)
+      } finally {
+        bitmap.close()
+      }
+    } finally {
+      setFotoPendiente(false)
+    }
+  }
 
   if (!abierta) return null
 
@@ -333,7 +435,22 @@ export function Puerta({
           {mensaje}
         </p>
       </div>
-      <div className="flex gap-2 p-3">
+      <div className="space-y-2 p-3">
+        <PrimaryButton type="button" className="w-full" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
+          <span className="inline-flex items-center gap-2">
+            <Camera size={18} weight="fill" />
+            {fotoPendiente ? 'Leyendo foto…' : 'Tomar foto'}
+          </span>
+        </PrimaryButton>
+        <input
+          ref={archivoRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="sr-only"
+          onChange={(event) => void alElegirFoto(event)}
+        />
+        <div className="flex gap-2">
         <GhostButton type="button" className="flex-1 bg-white" onClick={() => onFacing(facing === 'environment' ? 'user' : 'environment')}>
           <span className="inline-flex items-center gap-2">
             <CameraRotate size={18} weight="bold" />
@@ -346,6 +463,7 @@ export function Puerta({
             Detener
           </span>
         </GhostButton>
+        </div>
       </div>
     </div>
   )
