@@ -320,22 +320,20 @@ export function Puerta({
 
   return (
     <div className="overflow-hidden rounded-2xl bg-neutral-950 text-white">
-      <div className="relative">
+      <div className="relative h-44 sm:h-56">
         <video
           ref={videoRef}
           autoPlay
           playsInline
           muted
-          className="aspect-video w-full bg-neutral-950 object-contain"
+          className="h-full w-full bg-neutral-950 object-cover"
         />
-        <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-          <div className="absolute top-[46%] right-[6%] bottom-[8%] left-[6%] rounded-xl border-2 border-white" />
-        </div>
-        <p className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-4 pt-10 pb-4 text-sm font-semibold">
+        <div className="pointer-events-none absolute inset-3 rounded-xl border-2 border-white/90" aria-hidden="true" />
+        <p className="absolute inset-x-0 bottom-0 bg-neutral-950/70 px-3 py-2 text-xs font-semibold">
           {mensaje}
         </p>
       </div>
-      <div className="flex gap-2 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+      <div className="flex gap-2 p-3">
         <GhostButton type="button" className="flex-1 bg-white" onClick={() => onFacing(facing === 'environment' ? 'user' : 'environment')}>
           <span className="inline-flex items-center gap-2">
             <CameraRotate size={18} weight="bold" />
