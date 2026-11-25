@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { CheckCircle } from '@phosphor-icons/react'
 import { useSearchParams } from 'react-router-dom'
 import { BotonPuerta, Puerta } from '@/components/panel/Puerta'
 import {
@@ -41,6 +42,13 @@ export default function Asistencia() {
   const [lastPage, setLastPage] = useState(1)
   const [total, setTotal] = useState(0)
   const [exporting, setExporting] = useState(false)
+  const [aviso, setAviso] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!aviso) return
+    const id = window.setTimeout(() => setAviso(null), 2200)
+    return () => window.clearTimeout(id)
+  }, [aviso])
 
   useEffect(() => {
     if (!token) return
@@ -86,6 +94,7 @@ export default function Asistencia() {
       })
       setUltima(response.data)
       setPage(1)
+      setAviso(response.data.persona?.fullName ?? 'La entrada quedó guardada')
       const codigo = response.data.constancia?.codigoVerificacion
       setOk(
         codigo
@@ -138,6 +147,17 @@ export default function Asistencia() {
 
   return (
     <div className="space-y-4">
+      {aviso && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-neutral-950/45 px-6" role="alertdialog" aria-label="Asistencia registrada">
+          <div className="aviso-pop w-full max-w-xs rounded-2xl bg-white px-6 py-8 text-center shadow-[0_18px_40px_rgba(15,23,42,0.2)]">
+            <span className="mx-auto grid size-16 place-items-center rounded-full bg-emerald-100 text-emerald-600">
+              <CheckCircle size={42} weight="fill" />
+            </span>
+            <h3 className="mt-4 text-xl font-extrabold tracking-tight text-neutral-950">Asistencia registrada</h3>
+            <p className="mt-1 text-sm font-semibold text-neutral-600">{aviso}</p>
+          </div>
+        </div>
+      )}
       <header className="flex items-end justify-between gap-3">
         <div>
           <h2 className="text-2xl font-extrabold tracking-tight text-neutral-950">Asistencia</h2>
@@ -190,6 +210,7 @@ export default function Asistencia() {
         onCerrar={() => setPuertaAbierta(false)}
         onEntrada={(asistencia) => {
           setUltima(asistencia)
+          setAviso(asistencia.persona?.fullName ?? 'La entrada quedó guardada')
           const codigo = asistencia.constancia?.codigoVerificacion
           setError(null)
           setOk(
