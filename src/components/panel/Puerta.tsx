@@ -72,7 +72,7 @@ function textoCodigo(text: string) {
 
 function sirve(texto: string) {
   if (!texto || /^https?:/i.test(texto)) return false
-  return texto.includes('PubDSK_') || texto.includes('<<') || texto.includes('ICCOL') || /\d{6,}/.test(texto)
+  return texto.includes('PubDSK_') || texto.includes('<<') || texto.includes('ICCOL')
 }
 
 function cuadro(
@@ -89,10 +89,10 @@ function cuadro(
 ) {
   const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
   const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
-  const recorteX = completo ? 0 : Math.round(ancho * 0.04)
-  const recorteY = completo ? 0 : Math.round(alto * 0.22)
-  const recorteAncho = completo ? ancho : Math.max(1, Math.round(ancho * 0.92))
-  const recorteAlto = completo ? alto : Math.max(1, Math.round(alto * 0.56))
+  const recorteX = completo ? 0 : Math.round(ancho * 0.06)
+  const recorteY = completo ? 0 : Math.round(alto * 0.48)
+  const recorteAncho = completo ? ancho : Math.max(1, Math.round(ancho * 0.88))
+  const recorteAlto = completo ? alto : Math.max(1, Math.round(alto * 0.42))
   const escala = Math.min(1, maximo / recorteAncho)
   const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
   const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
@@ -200,16 +200,16 @@ export function Puerta({
         worker = await ventana.Tesseract.createWorker('eng')
         await worker.setParameters({ tessedit_pageseg_mode: '6' })
       }
-      const reconocimiento = await worker.recognize(cuadro(video, 1100, true))
+      const reconocimiento = await worker.recognize(cuadro(video, 1600, false))
       const texto = (reconocimiento.data.text ?? '').trim()
       return texto ? texto.slice(0, 2000) : null
     }
 
     async function leer() {
       if (!video) return null
-      const texto = await textoDeCodigo(cuadro(video, 1280, fallos.current % 2 === 0), true)
+      const texto = await textoDeCodigo(cuadro(video, 1600, true), true)
       if (texto) return texto
-      if (fallos.current > 0 && fallos.current % 4 === 0) return lineas()
+      if (fallos.current % 2 === 1) return lineas()
       return null
     }
 
@@ -261,13 +261,21 @@ export function Puerta({
         try {
           stream = await navigator.mediaDevices.getUserMedia({
             audio: false,
-            video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+            video: {
+              facingMode: facing,
+              width: { ideal: 1920, min: 1280 },
+              height: { ideal: 1080, min: 720 },
+            },
           })
         } catch {
           const otra = facing === 'environment' ? 'user' : 'environment'
           stream = await navigator.mediaDevices.getUserMedia({
             audio: false,
-            video: { facingMode: otra, width: { ideal: 1280 }, height: { ideal: 720 } },
+            video: {
+              facingMode: otra,
+              width: { ideal: 1920, min: 1280 },
+              height: { ideal: 1080, min: 720 },
+            },
           })
         }
         if (!activo) {
@@ -287,7 +295,7 @@ export function Puerta({
         if (capacidades?.focusMode?.includes('continuous')) ajustes.push({ focusMode: 'continuous' })
         if (capacidades?.exposureCompensation) {
           const { min, max } = capacidades.exposureCompensation
-          ajustes.push({ exposureCompensation: Math.min(max, Math.max(min, -1)) })
+          ajustes.push({ exposureCompensation: Math.min(max, Math.max(min, 0)) })
         }
         if (ajustes.length > 0) {
           await track.applyConstraints({ advanced: ajustes } as unknown as MediaTrackConstraints).catch(() => undefined)
@@ -318,10 +326,10 @@ export function Puerta({
           autoPlay
           playsInline
           muted
-          className="aspect-[3/4] w-full bg-neutral-950 object-cover sm:aspect-video"
+          className="aspect-video w-full bg-neutral-950 object-contain"
         />
         <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-          <div className="absolute top-[8%] right-[5%] bottom-[8%] left-[5%] rounded-xl border-2 border-white" />
+          <div className="absolute top-[46%] right-[6%] bottom-[8%] left-[6%] rounded-xl border-2 border-white" />
         </div>
         <p className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-4 pt-10 pb-4 text-sm font-semibold">
           {mensaje}
