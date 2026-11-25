@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: sira-cauca
+    runtime: static
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: VITE_API_URL
+        value: https://sira-cauca-api.onrender.com

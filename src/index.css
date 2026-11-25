@@ -1,0 +1,159 @@
+@import "@fontsource-variable/montserrat";
+@import "@fontsource/yellowtail/400.css";
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Montserrat Variable", sans-serif;
+  --font-script: "Yellowtail", cursive;
+
+  --color-red-sinova: #E10613;
+  --color-red-dark: #B90C10;
+  --color-black-sinova: #0A0A0A;
+  --color-card: #F5F5F5;
+}
+
+html,
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  background: #fff;
+  color: #171717;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+::selection {
+  background: #e10613;
+  color: #fff;
+}
+
+:focus-visible {
+  outline: 2px solid #e10613;
+  outline-offset: 3px;
+}
+
+#root {
+  width: 100%;
+  min-height: 100dvh;
+  isolation: isolate;
+}
+
+.page {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+}
+
+.mobile-nav {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  background: white;
+  border-top: 1px solid #eee;
+  padding: 1rem;
+  transform: translateY(-100%);
+  opacity: 0;
+  visibility: hidden;
+  transition: transform 0.25s ease, opacity 0.25s ease;
+}
+
+.mobile-nav.open {
+  transform: translateY(0);
+  opacity: 1;
+  visibility: visible;
+}
+
+@keyframes hero-rise {
+  from {
+    transform: translateY(18px);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+.hero-rise {
+  animation: hero-rise 0.75s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes login-rise {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.login-rise {
+  animation: login-rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.login-highlight {
+  animation: login-rise 0.75s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.login-highlight:nth-child(1) {
+  animation-delay: 0.12s;
+}
+
+.login-highlight:nth-child(2) {
+  animation-delay: 0.22s;
+}
+
+.login-highlight:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.panel-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #e10613 transparent;
+}
+
+.panel-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+
+.panel-scroll::-webkit-scrollbar-thumb {
+  background: #e10613;
+  border-radius: 999px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+@keyframes panel-rise {
+  from {
+    transform: translateY(10px);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+.panel-rise {
+  animation: panel-rise 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .hero-rise,
+  .login-rise,
+  .login-highlight,
+  .panel-rise {
+    animation: none;
+  }
+}
