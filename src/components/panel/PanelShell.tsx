@@ -148,7 +148,7 @@ export default function PanelShell() {
             <h1 className="truncate text-lg font-extrabold tracking-tight text-neutral-950 sm:text-xl">
               Hola, {user.fullName}
             </h1>
-            <p className="text-sm font-medium text-neutral-500">Bienvenido al sistema de Asistencia SENA</p>
+            <p className="hidden text-sm font-medium text-neutral-500 sm:block">Bienvenido al sistema de Asistencia SENA</p>
           </div>
 
           <div className="hidden items-center gap-4 text-sm font-semibold text-neutral-700 xl:flex">
@@ -210,7 +210,7 @@ export default function PanelShell() {
           </div>
         </header>
 
-        <main className="panel-scroll min-h-0 flex-1 overflow-y-auto px-4 pb-8 sm:px-6 lg:px-8">
+        <main className="panel-scroll min-h-0 flex-1 overflow-y-auto px-4 pt-1 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-6 sm:pb-8 lg:px-8">
           <div className="panel-rise">
             <Outlet />
           </div>

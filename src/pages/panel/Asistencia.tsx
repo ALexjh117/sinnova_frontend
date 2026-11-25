@@ -6,7 +6,6 @@ import {
   Field,
   GhostButton,
   Notice,
-  PageGrid,
   PrimaryButton,
   SelectInput,
   Td,
@@ -49,6 +48,12 @@ export default function Asistencia() {
       .then(setEventos)
       .catch((cause: unknown) => setError(errorMessage(cause, 'No se pudieron cargar los eventos')))
   }, [token])
+
+  useEffect(() => {
+    if (!eventoId && eventos.length === 1) {
+      setParams({ evento: String(eventos[0].id) })
+    }
+  }, [eventoId, eventos, setParams])
 
   useEffect(() => {
     if (!token || !eventoId) {
@@ -125,210 +130,230 @@ export default function Asistencia() {
     }
   }
 
+  function descargarPdf(codigo: string, folio: string) {
+    downloadFile(`/api/v1/certificados/${codigo}/descarga`, `constancia-${folio}.pdf`).catch((cause: unknown) =>
+      setError(errorMessage(cause, 'No se pudo descargar el PDF')),
+    )
+  }
+
   return (
-    <PageGrid
-      title="Asistencia"
-      actions={
-        <>
-          <BotonPuerta
-            abierta={puertaAbierta}
+    <div className="space-y-4">
+      <header className="flex items-end justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-extrabold tracking-tight text-neutral-950">Asistencia</h2>
+          <p className="text-sm font-medium text-neutral-600">
+            {eventoId ? `${total} registrados` : 'Elige el evento en curso'}
+          </p>
+        </div>
+      </header>
+
+      <Notice error={error} ok={ok} />
+
+      <Field label="Evento">
+        <SelectInput
+          value={eventoId}
+          onChange={(event) => {
+            setOk(null)
+            setError(null)
+            setPuertaAbierta(false)
+            setPage(1)
+            setParams(event.target.value ? { evento: event.target.value } : {})
+          }}
+        >
+          <option value="">Seleccione un evento</option>
+          {eventos.map((evento) => (
+            <option key={evento.id} value={evento.id}>
+              {evento.nombre} · {formatFecha(evento.fecha)} {formatHora(evento.horaInicio)}
+            </option>
+          ))}
+        </SelectInput>
+      </Field>
+
+      {!puertaAbierta && (
+        <BotonPuerta
+          abierta={false}
+          disabled={!eventoId}
+          onClick={() => {
+            setError(null)
+            setManualOpen(false)
+            setPuertaAbierta(true)
+          }}
+        />
+      )}
+
+      <Puerta
+        eventoId={eventoId}
+        token={token}
+        abierta={puertaAbierta}
+        facing={facing}
+        onFacing={setFacing}
+        onCerrar={() => setPuertaAbierta(false)}
+        onEntrada={(asistencia) => {
+          setUltima(asistencia)
+          const codigo = asistencia.constancia?.codigoVerificacion
+          setError(null)
+          setOk(
+            codigo
+              ? `Registrado: ${asistencia.persona?.fullName ?? 'asistencia'}. Código ${codigo}`
+              : `Registrado: ${asistencia.persona?.fullName ?? 'asistencia'}`,
+          )
+        }}
+        onEstado={(mensaje, fallo) => {
+          if (fallo) setError(mensaje)
+        }}
+      />
+
+      <div className="flex gap-2">
+        <GhostButton type="button" className="flex-1 sm:flex-none" disabled={!eventoId} onClick={() => setManualOpen((value) => !value)}>
+          {manualOpen ? 'Cerrar manual' : 'Registro manual'}
+        </GhostButton>
+        <GhostButton
+          type="button"
+          className="flex-1 sm:flex-none"
+          disabled={!eventoId || exporting}
+          onClick={() => void exportar()}
+        >
+          {exporting ? 'Exportando…' : 'Reporte'}
+        </GhostButton>
+      </div>
+
+      <form className="hidden md:block" onSubmit={porCodigo}>
+        <Field label="Lector de código">
+          <TextInput
+            ref={inputRef}
             disabled={!eventoId}
-            onClick={() => {
-              setError(null)
-              setPuertaAbierta((value) => !value)
-            }}
+            value={lectura}
+            placeholder="El lector escribe aquí y envía Enter"
+            onChange={(event) => setLectura(event.target.value)}
           />
-          <GhostButton type="button" disabled={!eventoId || exporting} onClick={() => void exportar()}>
-            {exporting ? 'Exportando…' : 'Descargar reporte'}
-          </GhostButton>
-          <GhostButton type="button" disabled={!eventoId} onClick={() => setManualOpen((value) => !value)}>
-            {manualOpen ? 'Cerrar captura' : 'Captura manual'}
-          </GhostButton>
-        </>
-      }
-      metrics={[
-        { label: 'Registrados', value: String(total) },
-        { label: 'Eventos en curso', value: String(eventos.length) },
-        { label: 'Modo', value: manualOpen ? 'Manual' : 'Código' },
-      ]}
-      notice={<Notice error={error} ok={ok} />}
-      toolbar={
-        <div className="grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] lg:items-end">
-          <Field label="Evento en curso">
+        </Field>
+      </form>
+
+      {manualOpen && (
+        <form className="grid gap-3 rounded-2xl bg-white p-4 shadow-[0_8px_24px_rgba(15,23,42,0.04)] sm:grid-cols-2" onSubmit={porManual}>
+          <Field label="Tipo de documento">
             <SelectInput
-              value={eventoId}
-              onChange={(event) => {
-                setOk(null)
-                setError(null)
-                setPuertaAbierta(false)
-                setPage(1)
-                setParams(event.target.value ? { evento: event.target.value } : {})
-              }}
+              value={manual.tipoDocumento}
+              onChange={(event) => setManual({ ...manual, tipoDocumento: event.target.value })}
             >
-              <option value="">Seleccione un evento</option>
-              {eventos.map((evento) => (
-                <option key={evento.id} value={evento.id}>
-                  {evento.nombre} · {formatFecha(evento.fecha)} {formatHora(evento.horaInicio)}
-                </option>
+              {TIPOS_DOCUMENTO.map((tipo) => (
+                <option key={tipo}>{tipo}</option>
               ))}
             </SelectInput>
           </Field>
-          <form onSubmit={porCodigo}>
-            <Field label="Código de barras">
-              <TextInput
-                ref={inputRef}
-                disabled={!eventoId}
-                value={lectura}
-                placeholder="El lector escribe aquí y envía Enter"
-                onChange={(event) => setLectura(event.target.value)}
-              />
-            </Field>
-          </form>
-        </div>
-      }
-      form={
-        puertaAbierta || manualOpen ? (
-        <>
-        <Puerta
-          eventoId={eventoId}
-          token={token}
-          abierta={puertaAbierta}
-          facing={facing}
-          onFacing={setFacing}
-          onEntrada={(asistencia) => {
-            setUltima(asistencia)
-            const codigo = asistencia.constancia?.codigoVerificacion
-            setError(null)
-            setOk(
-              codigo
-                ? `Registrado: ${asistencia.persona?.fullName ?? 'asistencia'}. Código ${codigo}`
-                : `Registrado: ${asistencia.persona?.fullName ?? 'asistencia'}`,
-            )
-          }}
-          onEstado={(mensaje, fallo) => {
-            if (fallo) setError(mensaje)
-          }}
-        />
-        {manualOpen ? (
-          <form className="grid gap-3 border-t border-neutral-100 pt-4 sm:grid-cols-2" onSubmit={porManual}>
-            <Field label="Tipo de documento">
-              <SelectInput
-                value={manual.tipoDocumento}
-                onChange={(event) => setManual({ ...manual, tipoDocumento: event.target.value })}
-              >
-                {TIPOS_DOCUMENTO.map((tipo) => (
-                  <option key={tipo}>{tipo}</option>
-                ))}
-              </SelectInput>
-            </Field>
-            <Field label="Número">
-              <TextInput
-                required
-                value={manual.numeroDocumento}
-                onChange={(event) => setManual({ ...manual, numeroDocumento: event.target.value })}
-              />
-            </Field>
-            <Field label="Nombres">
-              <TextInput required value={manual.nombres} onChange={(event) => setManual({ ...manual, nombres: event.target.value })} />
-            </Field>
-            <Field label="Apellidos">
-              <TextInput required value={manual.apellidos} onChange={(event) => setManual({ ...manual, apellidos: event.target.value })} />
-            </Field>
-            <PrimaryButton type="submit" disabled={busy || !eventoId}>
-              Registrar
-            </PrimaryButton>
-          </form>
-        ) : null}
-        </>
-        ) : null
-      }
-      footer={
-        eventoId && lastPage > 1 ? (
-          <>
-            <GhostButton type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
-              Anterior
-            </GhostButton>
-            <span className="grid size-8 place-items-center rounded-lg bg-red-sinova text-sm font-bold text-white">
-              {page}
-            </span>
-            <GhostButton type="button" disabled={page >= lastPage} onClick={() => setPage((value) => value + 1)}>
-              Siguiente
-            </GhostButton>
-          </>
-        ) : null
-      }
-    >
-      <>
+          <Field label="Número">
+            <TextInput
+              required
+              inputMode="numeric"
+              value={manual.numeroDocumento}
+              onChange={(event) => setManual({ ...manual, numeroDocumento: event.target.value })}
+            />
+          </Field>
+          <Field label="Nombres">
+            <TextInput required value={manual.nombres} onChange={(event) => setManual({ ...manual, nombres: event.target.value })} />
+          </Field>
+          <Field label="Apellidos">
+            <TextInput required value={manual.apellidos} onChange={(event) => setManual({ ...manual, apellidos: event.target.value })} />
+          </Field>
+          <PrimaryButton type="submit" className="sm:col-span-2" disabled={busy || !eventoId}>
+            Registrar
+          </PrimaryButton>
+        </form>
+      )}
+
       {ultima?.constancia?.estado === 'emitido' && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-100 bg-emerald-50 px-4 py-3">
-          <p className="text-sm font-semibold text-emerald-900">
-            {ultima.persona?.fullName}. Código {ultima.constancia.codigoVerificacion}. Folio {ultima.constancia.folio}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-emerald-50 px-4 py-3">
+          <p className="text-sm font-semibold text-emerald-950">
+            {ultima.persona?.fullName}
+            <span className="mt-0.5 block font-medium text-emerald-800">Folio {ultima.constancia.folio}</span>
           </p>
           <GhostButton
             type="button"
-            onClick={() =>
-              downloadFile(
-                `/api/v1/certificados/${ultima.constancia?.codigoVerificacion}/descarga`,
-                `constancia-${ultima.constancia?.folio}.pdf`,
-              ).catch((cause: unknown) => setError(errorMessage(cause, 'No se pudo descargar el PDF')))
-            }
+            onClick={() => descargarPdf(ultima.constancia!.codigoVerificacion, ultima.constancia!.folio)}
           >
             Descargar PDF
           </GhostButton>
         </div>
       )}
-      {!eventoId ? (
-        <p className="px-4 py-10 text-center text-sm font-medium text-neutral-500">
-          Elija un evento en curso para ver la asistencia.
-        </p>
-      ) : lista.length === 0 ? (
-        <p className="px-4 py-10 text-center text-sm font-medium text-neutral-500">
-          Todavía no hay asistencias en este evento.
-        </p>
-      ) : (
-        <DataTable heads={['Persona', 'Documento', 'Método', 'Hora', 'Código', 'PDF']}>
-          {lista.map((item) => (
-            <tr key={item.id}>
-              <Td className="font-bold">{item.persona?.fullName}</Td>
-              <Td>
-                {item.persona?.tipoDocumento} {item.persona?.numeroDocumento}
-              </Td>
-              <Td>{item.metodo === 'codigo_barras' ? 'Código de barras' : 'Manual'}</Td>
-              <Td>
-                {new Date(item.fechaHoraEntrada).toLocaleTimeString('es-CO', {
-                  hour: 'numeric',
-                  minute: '2-digit',
-                })}
-              </Td>
-              <Td>
-                {item.constancia
-                  ? item.constancia.estado === 'emitido'
-                    ? item.constancia.codigoVerificacion
-                    : 'Anulada'
-                  : 'Pendiente'}
-              </Td>
-              <Td>
-                {item.constancia?.estado === 'emitido' && (
-                  <GhostButton
-                    type="button"
-                    onClick={() =>
-                      downloadFile(
-                        `/api/v1/certificados/${item.constancia?.codigoVerificacion}/descarga`,
-                        `constancia-${item.constancia?.folio}.pdf`,
-                      ).catch((cause: unknown) => setError(errorMessage(cause, 'No se pudo descargar el PDF')))
-                    }
-                  >
-                    PDF
-                  </GhostButton>
-                )}
-              </Td>
-            </tr>
-          ))}
-        </DataTable>
-      )}
-      </>
-    </PageGrid>
+
+      <section className="overflow-hidden rounded-2xl bg-white shadow-[0_8px_24px_rgba(15,23,42,0.04)]">
+        {!eventoId ? (
+          <p className="px-4 py-10 text-center text-sm font-medium text-neutral-600">Elige un evento para ver quién ha entrado.</p>
+        ) : lista.length === 0 ? (
+          <p className="px-4 py-10 text-center text-sm font-medium text-neutral-600">Todavía no hay asistencias en este evento.</p>
+        ) : (
+          <>
+            <ul className="divide-y divide-neutral-100 md:hidden">
+              {lista.map((item) => (
+                <li key={item.id} className="flex items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0">
+                    <p className="truncate font-bold text-neutral-950">{item.persona?.fullName}</p>
+                    <p className="text-sm font-medium text-neutral-600">
+                      {item.persona?.tipoDocumento} {item.persona?.numeroDocumento} · {horaEntrada(item.fechaHoraEntrada)}
+                    </p>
+                  </div>
+                  {item.constancia?.estado === 'emitido' && (
+                    <GhostButton
+                      type="button"
+                      onClick={() => descargarPdf(item.constancia!.codigoVerificacion, item.constancia!.folio)}
+                    >
+                      PDF
+                    </GhostButton>
+                  )}
+                </li>
+              ))}
+            </ul>
+            <div className="hidden md:block">
+              <DataTable heads={['Persona', 'Documento', 'Método', 'Hora', 'Código', 'PDF']}>
+                {lista.map((item) => (
+                  <tr key={item.id}>
+                    <Td className="font-bold">{item.persona?.fullName}</Td>
+                    <Td>
+                      {item.persona?.tipoDocumento} {item.persona?.numeroDocumento}
+                    </Td>
+                    <Td>{item.metodo === 'codigo_barras' ? 'Código de barras' : 'Manual'}</Td>
+                    <Td>{horaEntrada(item.fechaHoraEntrada)}</Td>
+                    <Td>
+                      {item.constancia
+                        ? item.constancia.estado === 'emitido'
+                          ? item.constancia.codigoVerificacion
+                          : 'Anulada'
+                        : 'Pendiente'}
+                    </Td>
+                    <Td>
+                      {item.constancia?.estado === 'emitido' && (
+                        <GhostButton
+                          type="button"
+                          onClick={() => descargarPdf(item.constancia!.codigoVerificacion, item.constancia!.folio)}
+                        >
+                          PDF
+                        </GhostButton>
+                      )}
+                    </Td>
+                  </tr>
+                ))}
+              </DataTable>
+            </div>
+          </>
+        )}
+        {eventoId && lastPage > 1 && (
+          <footer className="flex items-center justify-end gap-2 border-t border-neutral-100 px-4 py-3">
+            <GhostButton type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
+              Anterior
+            </GhostButton>
+            <span className="grid size-8 place-items-center rounded-lg bg-red-sinova text-sm font-bold text-white">{page}</span>
+            <GhostButton type="button" disabled={page >= lastPage} onClick={() => setPage((value) => value + 1)}>
+              Siguiente
+            </GhostButton>
+          </footer>
+        )}
+      </section>
+    </div>
   )
+}
+
+function horaEntrada(valor: string) {
+  return new Date(valor).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' })
 }
 
 function descargarCsv(filas: Asistencia[], filename: string) {

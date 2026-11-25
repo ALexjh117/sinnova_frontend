@@ -5,7 +5,7 @@ import { useSession } from '@/lib/session'
 import type { EventoEstado } from '@/types/account'
 
 export const fieldClass =
-  'w-full rounded-xl border border-neutral-200 bg-neutral-50 px-3 py-2.5 text-sm font-medium text-neutral-900 outline-none transition focus:border-red-sinova/40 focus:bg-white focus:ring-4 focus:ring-red-sinova/10'
+  'w-full rounded-xl border border-neutral-200 bg-neutral-50 px-3 py-3 text-base font-medium text-neutral-900 outline-none transition focus:border-red-sinova/40 focus:bg-white focus:ring-4 focus:ring-red-sinova/10'
 
 export function PanelCard({ children }: { children: ReactNode }) {
   return (
@@ -59,12 +59,13 @@ export function SelectInput(props: SelectHTMLAttributes<HTMLSelectElement>) {
 
 export function PrimaryButton({
   children,
+  className = '',
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button
       {...props}
-      className="inline-flex items-center justify-center rounded-full bg-red-sinova px-4 py-2.5 text-sm font-bold text-white transition hover:bg-red-dark disabled:opacity-60"
+      className={`inline-flex min-h-11 touch-manipulation items-center justify-center rounded-full bg-red-sinova px-4 py-2.5 text-sm font-bold text-white transition select-none hover:bg-red-dark active:scale-[0.98] disabled:opacity-60 ${className}`}
     >
       {children}
     </button>
@@ -73,12 +74,13 @@ export function PrimaryButton({
 
 export function GhostButton({
   children,
+  className = '',
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button
       {...props}
-      className="inline-flex items-center justify-center rounded-full border border-neutral-200 bg-white px-4 py-2.5 text-sm font-bold text-neutral-800 transition hover:bg-neutral-50 disabled:opacity-60"
+      className={`inline-flex min-h-11 touch-manipulation items-center justify-center rounded-full border border-neutral-200 bg-white px-4 py-2.5 text-sm font-bold text-neutral-800 transition select-none hover:bg-neutral-50 active:scale-[0.98] disabled:opacity-60 ${className}`}
     >
       {children}
     </button>

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { DeviceMobileCamera, Scan, Stop, Webcam } from '@phosphor-icons/react'
+import { useEffect, useRef, useState } from 'react'
+import { CameraRotate, Scan, Stop } from '@phosphor-icons/react'
 import { GhostButton, PrimaryButton } from '@/components/panel/ui'
 import { api, errorMessage } from '@/lib/api'
 import type { Asistencia, Data } from '@/types/account'
@@ -12,43 +12,38 @@ type Lector = (
 type Trabajador = {
   setParameters: (parametros: Record<string, string>) => Promise<void>
   recognize: (imagen: HTMLCanvasElement) => Promise<{ data: { text?: string } }>
+  terminate: () => Promise<void>
 }
 
 let lector: Lector | null = null
+let lectorPendiente: Promise<void> | null = null
+const lienzo = document.createElement('canvas')
+const contexto = lienzo.getContext('2d', { willReadFrequently: true })
 
 function cargarLector() {
   if (lector) return Promise.resolve()
+  if (lectorPendiente) return lectorPendiente
   const importar = new Function('url', 'return import(url)') as (url: string) => Promise<{
     setZXingModuleOverrides: (opciones: { locateFile: (path: string, prefix: string) => string }) => void
     readBarcodes: Lector
   }>
-  return importar('https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.0/dist/es/reader/index.js').then((modulo) => {
-    modulo.setZXingModuleOverrides({
-      locateFile(path, prefix) {
-        if (path.endsWith('.wasm')) {
-          return `https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.0/dist/reader/${path}`
-        }
-        return prefix + path
-      },
-    })
-    lector = modulo.readBarcodes
-  })
+  lectorPendiente = importar('https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.0/dist/es/reader/index.js').then(
+    (modulo) => {
+      modulo.setZXingModuleOverrides({
+        locateFile(path, prefix) {
+          if (path.endsWith('.wasm')) {
+            return `https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.0/dist/reader/${path}`
+          }
+          return prefix + path
+        },
+      })
+      lector = modulo.readBarcodes
+    },
+  )
+  return lectorPendiente
 }
 
-function cargarTesseract() {
-  const ventana = window as Window & { Tesseract?: { createWorker: (idioma: string) => Promise<Trabajador> } }
-  if (ventana.Tesseract) return Promise.resolve(ventana.Tesseract)
-  return new Promise<{ createWorker: (idioma: string) => Promise<Trabajador> }>((resolve, reject) => {
-    const script = document.createElement('script')
-    script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
-    script.onload = () => {
-      if (ventana.Tesseract) resolve(ventana.Tesseract)
-      else reject(new Error('No se pudo cargar el lector de texto'))
-    }
-    script.onerror = () => reject(new Error('No se pudo cargar el lector de texto'))
-    document.head.appendChild(script)
-  })
-}
+void cargarLector()
 
 function bytesATexto(bytes: Uint8Array) {
   let texto = ''
@@ -75,28 +70,47 @@ function textoCodigo(text: string) {
   return text
 }
 
-function cuadro(origen: CanvasImageSource & { videoWidth?: number; naturalWidth?: number; width?: number; videoHeight?: number; naturalHeight?: number; height?: number }, maximo: number) {
-  const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
-  const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
-  const escala = Math.min(1, maximo / ancho)
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.max(1, Math.round(ancho * escala))
-  canvas.height = Math.max(1, Math.round(alto * escala))
-  canvas.getContext('2d', { willReadFrequently: true })?.drawImage(origen, 0, 0, canvas.width, canvas.height)
-  return canvas
+function sirve(texto: string) {
+  if (!texto || /^https?:/i.test(texto)) return false
+  return texto.includes('PubDSK_') || texto.includes('<<') || texto.includes('ICCOL') || /\d{6,}/.test(texto)
 }
 
-async function textoDeCodigo(canvas: HTMLCanvasElement) {
+function cuadro(
+  origen: CanvasImageSource & {
+    videoWidth?: number
+    naturalWidth?: number
+    width?: number
+    videoHeight?: number
+    naturalHeight?: number
+    height?: number
+  },
+  maximo: number,
+) {
+  const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
+  const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
+  const recorteX = Math.round(ancho * 0.04)
+  const recorteY = Math.round(alto * 0.22)
+  const recorteAncho = Math.max(1, Math.round(ancho * 0.92))
+  const recorteAlto = Math.max(1, Math.round(alto * 0.56))
+  const escala = Math.min(1, maximo / recorteAncho)
+  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
+  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
+  if (lienzo.width !== destinoAncho) lienzo.width = destinoAncho
+  if (lienzo.height !== destinoAlto) lienzo.height = destinoAlto
+  contexto?.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
+  return lienzo
+}
+
+async function textoDeCodigo(canvas: HTMLCanvasElement, intenso: boolean) {
   await cargarLector()
-  if (!lector) return null
-  const imagen = canvas.getContext('2d', { willReadFrequently: true })?.getImageData(0, 0, canvas.width, canvas.height)
-  if (!imagen) return null
+  if (!lector || !contexto) return null
+  const imagen = contexto.getImageData(0, 0, canvas.width, canvas.height)
   const codigos = await lector(imagen, {
     formats: ['PDF417', 'QRCode'],
     tryHarder: true,
     tryRotate: true,
     tryInvert: true,
-    tryDenoise: true,
+    tryDenoise: intenso,
     textMode: 'Hex',
     maxNumberOfSymbols: 3,
   })
@@ -105,10 +119,7 @@ async function textoDeCodigo(canvas: HTMLCanvasElement) {
     if (codigo.bytes?.length) candidatos.push(bytesATexto(codigo.bytes))
     candidatos.push(textoCodigo(codigo.text ?? ''))
     for (const texto of candidatos) {
-      if (!texto || /^https?:/i.test(texto)) continue
-      if (texto.includes('PubDSK_') || texto.includes('<<') || texto.includes('ICCOL') || /\d{6,}/.test(texto)) {
-        return texto.slice(0, 2000)
-      }
+      if (sirve(texto)) return texto.slice(0, 2000)
     }
   }
   return null
@@ -122,6 +133,7 @@ export function Puerta({
   onFacing,
   onEntrada,
   onEstado,
+  onCerrar,
 }: {
   eventoId: string
   token: string | null
@@ -130,6 +142,7 @@ export function Puerta({
   onFacing: (facing: 'environment' | 'user') => void
   onEntrada: (asistencia: Asistencia) => void
   onEstado: (mensaje: string, error: boolean) => void
+  onCerrar: () => void
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const eventoRef = useRef(eventoId)
@@ -139,8 +152,7 @@ export function Puerta({
   const ocupado = useRef(false)
   const pausaHasta = useRef(0)
   const fallos = useRef(0)
-  const worker = useRef<Trabajador | null>(null)
-  const [mensaje, setMensaje] = useState('Escaneando. Acerca el reverso de la cédula.')
+  const [mensaje, setMensaje] = useState('Encuadra el código de barras del reverso.')
 
   eventoRef.current = eventoId
   tokenRef.current = token
@@ -153,17 +165,7 @@ export function Puerta({
     const video = videoRef.current
     let stream: MediaStream | null = null
     let timer = 0
-
-    async function lineas(origen: HTMLVideoElement) {
-      const tesseract = await cargarTesseract()
-      if (!worker.current) {
-        worker.current = await tesseract.createWorker('eng')
-        await worker.current.setParameters({ tessedit_pageseg_mode: '6' })
-      }
-      const reconocimiento = await worker.current.recognize(cuadro(origen, 1280))
-      const texto = (reconocimiento.data.text ?? '').trim()
-      return texto ? texto.slice(0, 2000) : null
-    }
+    let worker: Trabajador | null = null
 
     async function registrar(lecturaCruda: string) {
       const respuesta = await api<Data<Asistencia>>(`/api/v1/eventos/${eventoRef.current}/asistencias`, {
@@ -180,48 +182,79 @@ export function Puerta({
       )
     }
 
+    async function lineas() {
+      if (!video) return null
+      const ventana = window as Window & { Tesseract?: { createWorker: (idioma: string) => Promise<Trabajador> } }
+      if (!ventana.Tesseract) {
+        await new Promise<void>((resolve, reject) => {
+          const script = document.createElement('script')
+          script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
+          script.onload = () => resolve()
+          script.onerror = () => reject(new Error('No se pudo cargar el lector de texto'))
+          document.head.appendChild(script)
+        })
+      }
+      if (!ventana.Tesseract) return null
+      if (!worker) {
+        worker = await ventana.Tesseract.createWorker('eng')
+        await worker.setParameters({ tessedit_pageseg_mode: '6' })
+      }
+      const reconocimiento = await worker.recognize(cuadro(video, 1100))
+      const texto = (reconocimiento.data.text ?? '').trim()
+      return texto ? texto.slice(0, 2000) : null
+    }
+
+    async function leer() {
+      if (!video) return null
+      const texto = await textoDeCodigo(cuadro(video, 1280), true)
+      if (texto) return texto
+      if (fallos.current > 0 && fallos.current % 4 === 0) return lineas()
+      return null
+    }
+
+    function programar(espera: number) {
+      timer = window.setTimeout(() => void ciclo(), espera)
+    }
+
     async function ciclo() {
-      if (!activo || ocupado.current || !stream || Date.now() < pausaHasta.current || !video?.videoWidth) return
+      if (!activo) return
+      if (ocupado.current || !stream || Date.now() < pausaHasta.current || !video?.videoWidth) {
+        programar(140)
+        return
+      }
       ocupado.current = true
+      let espera = 50
       try {
-        const texto = await textoDeCodigo(cuadro(video, 1280))
+        const texto = await leer()
         if (!activo) return
         if (texto) {
           fallos.current = 0
           await registrar(texto)
-          pausaHasta.current = Date.now() + 4000
+          pausaHasta.current = Date.now() + 2200
+          espera = 2200
           return
         }
         fallos.current += 1
-        if (fallos.current >= 6) {
-          fallos.current = 0
-          setMensaje('Escaneando las líneas de la cédula…')
-          const leido = await lineas(video)
-          if (!activo) return
-          if (leido) {
-            await registrar(leido)
-            pausaHasta.current = Date.now() + 4000
-          } else {
-            setMensaje('Escaneando. Acerca el reverso de la cédula.')
-          }
-        }
       } catch (cause) {
         const texto = errorMessage(cause, 'No se pudo leer la cédula')
         if (/ya ingresó/i.test(texto)) {
           setMensaje('Esa persona ya ingresó.')
-          pausaHasta.current = Date.now() + 4000
+          pausaHasta.current = Date.now() + 2200
+          espera = 2200
         } else {
           estadoRef.current(texto, true)
-          pausaHasta.current = Date.now() + 2000
+          pausaHasta.current = Date.now() + 1600
+          espera = 1600
         }
       } finally {
         ocupado.current = false
+        if (activo) programar(espera)
       }
     }
 
     void (async () => {
       try {
-        setMensaje('Cargando el lector…')
+        setMensaje('Preparando la cámara…')
         await cargarLector()
         if (!activo) return
         try {
@@ -247,10 +280,12 @@ export function Puerta({
         const track = stream.getVideoTracks()[0]
         const capacidades = track.getCapabilities?.() as { focusMode?: string[] }
         if (capacidades?.focusMode?.includes('continuous')) {
-          await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] } as unknown as MediaTrackConstraints).catch(() => undefined)
+          await track
+            .applyConstraints({ advanced: [{ focusMode: 'continuous' }] } as unknown as MediaTrackConstraints)
+            .catch(() => undefined)
         }
-        setMensaje('Escaneando. Acerca el reverso de la cédula.')
-        timer = window.setInterval(() => void ciclo(), 1200)
+        setMensaje('Encuadra el código de barras del reverso.')
+        programar(60)
       } catch (cause) {
         if (activo) estadoRef.current(errorMessage(cause, 'No se pudo abrir la cámara.'), true)
       }
@@ -258,7 +293,8 @@ export function Puerta({
 
     return () => {
       activo = false
-      window.clearInterval(timer)
+      window.clearTimeout(timer)
+      void worker?.terminate()
       stream?.getTracks().forEach((track) => track.stop())
       if (video) video.srcObject = null
     }
@@ -267,23 +303,36 @@ export function Puerta({
   if (!abierta) return null
 
   return (
-    <div className="space-y-3 border-t border-neutral-100 pt-4">
-      <video ref={videoRef} autoPlay playsInline muted className="aspect-video w-full rounded-xl bg-neutral-950 object-cover" />
-      <div className="flex flex-wrap items-center gap-2">
-        <CamaraBoton
-          activo={facing === 'environment'}
-          label="Trasera"
-          onClick={() => onFacing('environment')}
-          icon={<DeviceMobileCamera size={18} weight="fill" />}
+    <div className="overflow-hidden rounded-2xl bg-neutral-950 text-white">
+      <div className="relative">
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          className="aspect-[3/4] w-full bg-neutral-950 object-cover sm:aspect-video"
         />
-        <CamaraBoton
-          activo={facing === 'user'}
-          label="Frontal"
-          onClick={() => onFacing('user')}
-          icon={<Webcam size={18} weight="fill" />}
-        />
+        <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+          <div className="absolute top-[22%] right-[4%] left-[4%] h-[56%] rounded-xl border-2 border-white shadow-[0_0_0_999px_rgba(0,0,0,0.42)]" />
+        </div>
+        <p className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-4 pt-10 pb-4 text-sm font-semibold">
+          {mensaje}
+        </p>
       </div>
-      <p className="text-sm font-semibold text-neutral-700">{mensaje}</p>
+      <div className="flex gap-2 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        <GhostButton type="button" className="flex-1 bg-white" onClick={() => onFacing(facing === 'environment' ? 'user' : 'environment')}>
+          <span className="inline-flex items-center gap-2">
+            <CameraRotate size={18} weight="bold" />
+            {facing === 'environment' ? 'Trasera' : 'Frontal'}
+          </span>
+        </GhostButton>
+        <GhostButton type="button" className="flex-1 bg-white" onClick={onCerrar}>
+          <span className="inline-flex items-center gap-2">
+            <Stop size={16} weight="fill" />
+            Detener
+          </span>
+        </GhostButton>
+      </div>
     </div>
   )
 }
@@ -298,46 +347,18 @@ export function BotonPuerta({
   onClick: () => void
 }) {
   return abierta ? (
-    <GhostButton type="button" onClick={onClick}>
+    <GhostButton type="button" className="w-full sm:w-auto" onClick={onClick}>
       <span className="inline-flex items-center gap-2">
         <Stop size={16} weight="fill" />
         Detener
       </span>
     </GhostButton>
   ) : (
-    <PrimaryButton type="button" disabled={disabled} onClick={onClick}>
+    <PrimaryButton type="button" className="w-full sm:w-auto" disabled={disabled} onClick={onClick}>
       <span className="inline-flex items-center gap-2">
         <Scan size={16} weight="bold" />
-        Escanear
+        Escanear cédula
       </span>
     </PrimaryButton>
-  )
-}
-
-function CamaraBoton({
-  activo,
-  label,
-  icon,
-  onClick,
-}: {
-  activo: boolean
-  label: string
-  icon: ReactNode
-  onClick: () => void
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={activo}
-      onClick={onClick}
-      className={
-        activo
-          ? 'inline-flex items-center gap-2 rounded-full bg-neutral-950 px-3 py-2 text-sm font-bold text-white'
-          : 'inline-flex items-center gap-2 rounded-full border border-neutral-200 bg-white px-3 py-2 text-sm font-bold text-neutral-700'
-      }
-    >
-      {icon}
-      {label}
-    </button>
   )
 }
