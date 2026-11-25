@@ -75,6 +75,62 @@ function sirve(texto: string) {
   return texto.includes('PubDSK_') || texto.includes('<<') || texto.includes('ICCOL')
 }
 
+function extraerCedula(raw: string) {
+  const upper = raw.toUpperCase().replace(/[«‹]/g, '<')
+  const pegado = upper.replace(/[^A-Z0-9<]/g, '')
+  const doc = pegado.match(/COL([0-9O]{6,12})/)
+  let numero = doc?.[1].replace(/O/g, '0').replace(/^0+/, '') ?? ''
+  if (numero.length > 10) numero = numero.slice(0, 10)
+  const nombre = upper.match(/([A-Z]{2,}(?:\s*<\s*[A-Z]{2,})*)\s*<\s*<\s*([A-Z]{2,}(?:\s*<\s*[A-Z]{2,})*)/)
+  if (numero.length >= 6 && nombre) {
+    const apellidos = nombre[1].replace(/<+/g, ' ').replace(/\s+/g, ' ').trim()
+    const nombres = nombre[2].replace(/<+/g, ' ').replace(/\s+/g, ' ').trim()
+    if (apellidos && nombres) return `${numero}|${apellidos}|${nombres}`
+  }
+  if (upper.includes('PubDSK_')) return raw.slice(0, 2000)
+  return null
+}
+
+const ocrLienzo = document.createElement('canvas')
+
+function contraste(
+  origen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
+  maximo: number,
+  completo: boolean,
+) {
+  const ancho = origen.videoWidth || origen.width || 1
+  const alto = origen.videoHeight || origen.height || 1
+  const recorteX = completo ? 0 : Math.round(ancho * 0.04)
+  const recorteY = completo ? 0 : Math.round(alto * 0.42)
+  const recorteAncho = completo ? ancho : Math.max(1, Math.round(ancho * 0.92))
+  const recorteAlto = completo ? alto : Math.max(1, Math.round(alto * 0.5))
+  const escala = Math.min(1, maximo / recorteAncho)
+  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
+  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
+  ocrLienzo.width = destinoAncho
+  ocrLienzo.height = destinoAlto
+  const ctx = ocrLienzo.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return ocrLienzo
+  ctx.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
+  const imagen = ctx.getImageData(0, 0, destinoAncho, destinoAlto)
+  const datos = imagen.data
+  let suma = 0
+  const pixeles = datos.length / 4
+  for (let i = 0; i < datos.length; i += 4) {
+    suma += 0.299 * datos[i] + 0.587 * datos[i + 1] + 0.114 * datos[i + 2]
+  }
+  const corte = suma / pixeles
+  for (let i = 0; i < datos.length; i += 4) {
+    const luz = 0.299 * datos[i] + 0.587 * datos[i + 1] + 0.114 * datos[i + 2]
+    const valor = luz < corte ? 0 : 255
+    datos[i] = valor
+    datos[i + 1] = valor
+    datos[i + 2] = valor
+  }
+  ctx.putImageData(imagen, 0, 0)
+  return ocrLienzo
+}
+
 function cuadro(
   origen: CanvasImageSource & {
     videoWidth?: number
@@ -212,8 +268,10 @@ export function Puerta({
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
-      const codigo = await textoDeCodigo(cuadro(imagen, 2400, true), true)
-      if (codigo) return codigo
+      const codigo = await textoDeCodigo(cuadro(imagen, 1800, true), true)
+      const delCodigo = codigo ? extraerCedula(codigo) : null
+      if (delCodigo) return delCodigo
+
       const ventana = window as Window & { Tesseract?: { createWorker: (idioma: string) => Promise<Trabajador> } }
       if (!ventana.Tesseract) {
         await new Promise<void>((resolve, reject) => {
@@ -225,13 +283,18 @@ export function Puerta({
         })
       }
       if (!ventana.Tesseract) return null
-      if (!worker) {
-        worker = await ventana.Tesseract.createWorker('eng')
-        await worker.setParameters({ tessedit_pageseg_mode: '6' })
-      }
-      const reconocimiento = await worker.recognize(cuadro(imagen, 2400, false))
-      const texto = (reconocimiento.data.text ?? '').trim()
-      return texto && sirve(texto) ? texto.slice(0, 2000) : null
+      if (!worker) worker = await ventana.Tesseract.createWorker('eng')
+      await worker.setParameters({
+        tessedit_pageseg_mode: '6',
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<',
+      })
+
+      const completa = await worker.recognize(contraste(imagen, 1600, true))
+      const deCompleta = extraerCedula(completa.data.text ?? '')
+      if (deCompleta) return deCompleta
+
+      const franja = await worker.recognize(contraste(imagen, 1800, false))
+      return extraerCedula(franja.data.text ?? '')
     }
 
     procesarRef.current = async (imagen) => {
@@ -243,7 +306,7 @@ export function Puerta({
         const texto = await leerImagen(imagen)
         if (!activo) return
         if (!texto) {
-          setMensaje('No se leyó. Toma otra foto, sin reflejo y con las tres líneas nítidas.')
+          setMensaje('No se leyeron las tres líneas. Acerca la foto, sin reflejo, hasta que se vean nítidas.')
           return
         }
         await registrar(texto)
@@ -255,7 +318,7 @@ export function Puerta({
           pausaHasta.current = Date.now() + 2200
         } else {
           estadoRef.current(texto, true)
-          setMensaje('No se leyó la foto. Intenta de nuevo.')
+          setMensaje(texto)
         }
       } finally {
         ocupado.current = false
@@ -265,8 +328,12 @@ export function Puerta({
     async function leer() {
       if (!video) return null
       const texto = await textoDeCodigo(cuadro(video, 1600, true), true)
-      if (texto) return texto
-      if (fallos.current % 2 === 1) return lineas()
+      const delCodigo = texto ? extraerCedula(texto) : null
+      if (delCodigo) return delCodigo
+      if (fallos.current % 2 === 1) {
+        const leido = await lineas()
+        return leido ? extraerCedula(leido) : null
+      }
       return null
     }
 
