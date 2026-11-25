@@ -146,9 +146,9 @@ export default function Asistencia() {
   }
 
   return (
-    <div className="space-y-4">
+    <>
       {aviso && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-neutral-950/45 px-6" role="alertdialog" aria-label="Asistencia registrada">
+        <div className="fixed inset-0 z-[70] grid place-items-center bg-neutral-950/45 px-6" role="alertdialog" aria-label="Asistencia registrada">
           <div className="aviso-pop w-full max-w-xs rounded-2xl bg-white px-6 py-8 text-center shadow-[0_18px_40px_rgba(15,23,42,0.2)]">
             <span className="mx-auto grid size-16 place-items-center rounded-full bg-emerald-100 text-emerald-600">
               <CheckCircle size={42} weight="fill" />
@@ -158,6 +158,33 @@ export default function Asistencia() {
           </div>
         </div>
       )}
+      <Puerta
+        eventoId={eventoId}
+        token={token}
+        abierta={puertaAbierta}
+        facing={facing}
+        onFacing={setFacing}
+        onCerrar={() => setPuertaAbierta(false)}
+        onManual={() => {
+          setPuertaAbierta(false)
+          setManualOpen(true)
+        }}
+        onEntrada={(asistencia) => {
+          setUltima(asistencia)
+          setAviso(asistencia.persona?.fullName ?? 'La entrada quedó guardada')
+          const codigo = asistencia.constancia?.codigoVerificacion
+          setError(null)
+          setOk(
+            codigo
+              ? `Registrado: ${asistencia.persona?.fullName ?? 'asistencia'}. Código ${codigo}`
+              : `Registrado: ${asistencia.persona?.fullName ?? 'asistencia'}`,
+          )
+        }}
+        onEstado={(mensaje, fallo) => {
+          if (fallo) setError(mensaje)
+        }}
+      />
+    <div className={puertaAbierta ? 'hidden' : 'space-y-4'}>
       <header className="flex items-end justify-between gap-3">
         <div>
           <h2 className="text-2xl font-extrabold tracking-tight text-neutral-950">Asistencia</h2>
@@ -200,29 +227,6 @@ export default function Asistencia() {
           }}
         />
       )}
-
-      <Puerta
-        eventoId={eventoId}
-        token={token}
-        abierta={puertaAbierta}
-        facing={facing}
-        onFacing={setFacing}
-        onCerrar={() => setPuertaAbierta(false)}
-        onEntrada={(asistencia) => {
-          setUltima(asistencia)
-          setAviso(asistencia.persona?.fullName ?? 'La entrada quedó guardada')
-          const codigo = asistencia.constancia?.codigoVerificacion
-          setError(null)
-          setOk(
-            codigo
-              ? `Registrado: ${asistencia.persona?.fullName ?? 'asistencia'}. Código ${codigo}`
-              : `Registrado: ${asistencia.persona?.fullName ?? 'asistencia'}`,
-          )
-        }}
-        onEstado={(mensaje, fallo) => {
-          if (fallo) setError(mensaje)
-        }}
-      />
 
       <div className="flex gap-2">
         <GhostButton type="button" className="flex-1 sm:flex-none" disabled={!eventoId} onClick={() => setManualOpen((value) => !value)}>
@@ -370,6 +374,7 @@ export default function Asistencia() {
         )}
       </section>
     </div>
+    </>
   )
 }
 

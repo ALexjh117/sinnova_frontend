@@ -1,19 +1,24 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
-import { Camera, CameraRotate, Scan, Stop } from '@phosphor-icons/react'
+import { Camera, CameraRotate, Flashlight, Scan, X } from '@phosphor-icons/react'
 import { GhostButton, PrimaryButton } from '@/components/panel/ui'
 import { api, errorMessage } from '@/lib/api'
 import type { Asistencia, Data } from '@/types/account'
 
-type Lector = (
-  image: ImageData,
-  options: Record<string, unknown>,
-) => Promise<{ bytes?: Uint8Array; text?: string }[]>
+type Simbolo = { format?: string; bytes?: Uint8Array; text?: string }
+
+type Lector = (image: ImageData, options: Record<string, unknown>) => Promise<Simbolo[]>
 
 type Trabajador = {
   setParameters: (parametros: Record<string, string>) => Promise<void>
   recognize: (imagen: HTMLCanvasElement) => Promise<{ data: { text?: string } }>
   terminate: () => Promise<void>
 }
+
+type Barras = { pdf417: string | null; qr: string | null }
+
+type Rango = { min: number; max: number; step: number }
+
+const ESPERA_LECTURA = 14000
 
 let lector: Lector | null = null
 let lectorPendiente: Promise<void> | null = null
@@ -70,9 +75,11 @@ function textoCodigo(text: string) {
   return text
 }
 
-function sirve(texto: string) {
-  if (!texto || /^https?:/i.test(texto)) return false
-  return texto.includes('PubDSK_') || texto.includes('<<') || texto.includes('ICCOL')
+function payload(codigo: Simbolo) {
+  const desdeBytes = codigo.bytes?.length ? bytesATexto(codigo.bytes) : ''
+  const desdeTexto = textoCodigo(codigo.text ?? '')
+  if (desdeBytes.includes('PubDSK_') || desdeBytes.includes('ICCOL') || desdeBytes.includes('<<')) return desdeBytes
+  return desdeTexto || desdeBytes
 }
 
 function extraerCedula(raw: string) {
@@ -91,19 +98,35 @@ function extraerCedula(raw: string) {
   return null
 }
 
+function numeroDe(lectura: string) {
+  const pipe = lectura.match(/^(\d{6,12})\|/)
+  return pipe?.[1] ?? null
+}
+
+function lecturaDeBarras(barras: Barras) {
+  if (barras.pdf417) return barras.pdf417
+  if (!barras.qr) return null
+  const extraida = extraerCedula(barras.qr)
+  if (extraida) return extraida
+  const limpio = barras.qr.trim()
+  if (/^https?:/i.test(limpio)) return null
+  const solo = limpio.replace(/\D/g, '')
+  if (solo.length >= 6 && solo.length <= 12 && solo.length >= limpio.replace(/\s/g, '').length - 2) return solo
+  return null
+}
+
 const ocrLienzo = document.createElement('canvas')
 
 function contraste(
   origen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
   maximo: number,
-  completo: boolean,
 ) {
   const ancho = origen.videoWidth || origen.width || 1
   const alto = origen.videoHeight || origen.height || 1
-  const recorteX = completo ? 0 : Math.round(ancho * 0.04)
-  const recorteY = completo ? 0 : Math.round(alto * 0.42)
-  const recorteAncho = completo ? ancho : Math.max(1, Math.round(ancho * 0.92))
-  const recorteAlto = completo ? alto : Math.max(1, Math.round(alto * 0.5))
+  const recorteX = Math.round(ancho * 0.04)
+  const recorteY = Math.round(alto * 0.42)
+  const recorteAncho = Math.max(1, Math.round(ancho * 0.92))
+  const recorteAlto = Math.max(1, Math.round(alto * 0.5))
   const escala = Math.min(1, maximo / recorteAncho)
   const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
   const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
@@ -141,45 +164,64 @@ function cuadro(
     height?: number
   },
   maximo: number,
-  completo: boolean,
 ) {
   const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
   const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
-  const recorteX = completo ? 0 : Math.round(ancho * 0.06)
-  const recorteY = completo ? 0 : Math.round(alto * 0.48)
-  const recorteAncho = completo ? ancho : Math.max(1, Math.round(ancho * 0.88))
-  const recorteAlto = completo ? alto : Math.max(1, Math.round(alto * 0.42))
-  const escala = Math.min(1, maximo / recorteAncho)
-  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
-  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
+  const escala = Math.min(1, maximo / ancho)
+  const destinoAncho = Math.max(1, Math.round(ancho * escala))
+  const destinoAlto = Math.max(1, Math.round(alto * escala))
   if (lienzo.width !== destinoAncho) lienzo.width = destinoAncho
   if (lienzo.height !== destinoAlto) lienzo.height = destinoAlto
-  contexto?.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
+  contexto?.drawImage(origen, 0, 0, destinoAncho, destinoAlto)
   return lienzo
 }
 
-async function textoDeCodigo(canvas: HTMLCanvasElement, intenso: boolean) {
+async function leerBarras(canvas: HTMLCanvasElement): Promise<Barras> {
   await cargarLector()
-  if (!lector || !contexto) return null
+  const vacio = { pdf417: null, qr: null }
+  if (!lector || !contexto) return vacio
   const imagen = contexto.getImageData(0, 0, canvas.width, canvas.height)
   const codigos = await lector(imagen, {
     formats: ['PDF417', 'QRCode'],
     tryHarder: true,
     tryRotate: true,
     tryInvert: true,
-    tryDenoise: intenso,
+    tryDenoise: true,
     textMode: 'Hex',
-    maxNumberOfSymbols: 3,
+    maxNumberOfSymbols: 4,
   })
+  const salida: Barras = { pdf417: null, qr: null }
   for (const codigo of codigos) {
-    const candidatos = []
-    if (codigo.bytes?.length) candidatos.push(bytesATexto(codigo.bytes))
-    candidatos.push(textoCodigo(codigo.text ?? ''))
-    for (const texto of candidatos) {
-      if (sirve(texto)) return texto.slice(0, 2000)
+    const texto = payload(codigo).slice(0, 2000)
+    if (!texto) continue
+    const formato = (codigo.format ?? '').toUpperCase()
+    if (formato.includes('PDF417') || texto.includes('PubDSK_')) {
+      if (texto.includes('PubDSK_')) salida.pdf417 = texto
+      continue
     }
+    if (formato.includes('QR')) salida.qr = texto
   }
-  return null
+  return salida
+}
+
+async function prepararOcr() {
+  const ventana = window as Window & { Tesseract?: { createWorker: (idioma: string) => Promise<Trabajador> } }
+  if (!ventana.Tesseract) {
+    await new Promise<void>((resolve, reject) => {
+      const script = document.createElement('script')
+      script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
+      script.onload = () => resolve()
+      script.onerror = () => reject(new Error('No se pudo cargar el lector de texto'))
+      document.head.appendChild(script)
+    })
+  }
+  if (!ventana.Tesseract) return null
+  const worker = await ventana.Tesseract.createWorker('eng')
+  await worker.setParameters({
+    tessedit_pageseg_mode: '6',
+    tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<',
+  })
+  return worker
 }
 
 export function Puerta({
@@ -191,6 +233,7 @@ export function Puerta({
   onEntrada,
   onEstado,
   onCerrar,
+  onManual,
 }: {
   eventoId: string
   token: string | null
@@ -200,6 +243,7 @@ export function Puerta({
   onEntrada: (asistencia: Asistencia) => void
   onEstado: (mensaje: string, error: boolean) => void
   onCerrar: () => void
+  onManual: () => void
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
@@ -207,20 +251,35 @@ export function Puerta({
   const procesarRef = useRef<(imagen: CanvasImageSource & { width: number; height: number }) => Promise<void>>(
     async () => undefined,
   )
-  const [fotoPendiente, setFotoPendiente] = useState(false)
+  const reanudarRef = useRef<() => void>(() => undefined)
+  const vistos = useRef(new Set<string>())
   const eventoRef = useRef(eventoId)
   const tokenRef = useRef(token)
   const entradaRef = useRef(onEntrada)
   const estadoRef = useRef(onEstado)
   const ocupado = useRef(false)
   const pausaHasta = useRef(0)
-  const fallos = useRef(0)
-  const [mensaje, setMensaje] = useState('Si la cédula está en una pantalla, usa Tomar foto.')
+  const [fotoPendiente, setFotoPendiente] = useState(false)
+  const [mensaje, setMensaje] = useState('Enfoca el código de la cédula amarilla o las tres líneas de la nueva.')
+  const [agotado, setAgotado] = useState(false)
+  const [zoom, setZoom] = useState(1)
+  const [zoomRango, setZoomRango] = useState<Rango | null>(null)
+  const [tieneLuz, setTieneLuz] = useState(false)
+  const [luz, setLuz] = useState(false)
 
   eventoRef.current = eventoId
   tokenRef.current = token
   entradaRef.current = onEntrada
   estadoRef.current = onEstado
+
+  useEffect(() => {
+    if (!abierta) return
+    const previo = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = previo
+    }
+  }, [abierta])
 
   useEffect(() => {
     if (!abierta || !eventoId || !token) return
@@ -229,177 +288,219 @@ export function Puerta({
     let stream: MediaStream | null = null
     let timer = 0
     let worker: Trabajador | null = null
+    let ocrPendiente: Promise<Trabajador | null> | null = null
+    let proximaMrz = 0
+    const enviadas = new Set<string>()
+    const omitidas = new Set<string>()
+    const inicio = { valor: Date.now() }
+    const seguir = { valor: true }
 
-    async function registrar(lecturaCruda: string) {
-      const respuesta = await api<Data<Asistencia>>(`/api/v1/eventos/${eventoRef.current}/asistencias`, {
-        method: 'POST',
-        token: tokenRef.current,
-        body: JSON.stringify({ metodo: 'codigo_barras', lecturaCruda }),
-      })
-      entradaRef.current(respuesta.data)
-      const codigo = respuesta.data.constancia?.codigoVerificacion
-      setMensaje(
-        codigo
-          ? `${respuesta.data.persona?.fullName ?? 'Entrada registrada'}. Código ${codigo}`
-          : 'Entrada registrada. Siguiente cédula.',
-      )
+    function decir(texto: string) {
+      setMensaje((actual) => (actual === texto ? actual : texto))
     }
 
-    async function lineas() {
-      if (!video) return null
-      const ventana = window as Window & { Tesseract?: { createWorker: (idioma: string) => Promise<Trabajador> } }
-      if (!ventana.Tesseract) {
-        await new Promise<void>((resolve, reject) => {
-          const script = document.createElement('script')
-          script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
-          script.onload = () => resolve()
-          script.onerror = () => reject(new Error('No se pudo cargar el lector de texto'))
-          document.head.appendChild(script)
+    async function registrar(lecturaCruda: string, enVivo: boolean) {
+      const numero = numeroDe(lecturaCruda)
+      if (enviadas.has(lecturaCruda) || (numero && vistos.current.has(numero))) {
+        decir('Esa persona ya ingresó a este evento.')
+        pausaHasta.current = Date.now() + 2200
+        return 'repetida' as const
+      }
+      if (enVivo && omitidas.has(lecturaCruda)) return 'omitida' as const
+      try {
+        const respuesta = await api<Data<Asistencia>>(`/api/v1/eventos/${eventoRef.current}/asistencias`, {
+          method: 'POST',
+          token: tokenRef.current,
+          body: JSON.stringify({ metodo: 'codigo_barras', lecturaCruda }),
         })
+        enviadas.add(lecturaCruda)
+        const documento = respuesta.data.persona?.numeroDocumento
+        if (documento) vistos.current.add(documento)
+        if (numero) vistos.current.add(numero)
+        entradaRef.current(respuesta.data)
+        decir('Entrada registrada. Siguiente cédula.')
+        return 'ok' as const
+      } catch (cause) {
+        if (/ya ingresó/i.test(errorMessage(cause, ''))) {
+          enviadas.add(lecturaCruda)
+          if (numero) vistos.current.add(numero)
+          decir('Esa persona ya ingresó a este evento.')
+          pausaHasta.current = Date.now() + 2200
+          return 'repetida' as const
+        }
+        if (enVivo) omitidas.add(lecturaCruda)
+        throw cause
       }
-      if (!ventana.Tesseract) return null
-      if (!worker) {
-        worker = await ventana.Tesseract.createWorker('eng')
-        await worker.setParameters({ tessedit_pageseg_mode: '6' })
+    }
+
+    function asegurarOcr() {
+      if (worker) return Promise.resolve(worker)
+      if (!ocrPendiente) {
+        ocrPendiente = prepararOcr()
+          .then((creado) => {
+            if (!activo) {
+              void creado?.terminate()
+              return null
+            }
+            worker = creado
+            return creado
+          })
+          .catch(() => null)
       }
-      const reconocimiento = await worker.recognize(cuadro(video, 1600, false))
-      const texto = (reconocimiento.data.text ?? '').trim()
-      return texto ? texto.slice(0, 2000) : null
+      return ocrPendiente
+    }
+
+    async function leerMrz(imagen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number }) {
+      if (!worker) return null
+      const reconocimiento = await worker.recognize(contraste(imagen, 1600))
+      return extraerCedula(reconocimiento.data.text ?? '')
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
-      const codigo = await textoDeCodigo(cuadro(imagen, 1800, true), true)
-      const delCodigo = codigo ? extraerCedula(codigo) : null
-      if (delCodigo) return delCodigo
-
-      const ventana = window as Window & { Tesseract?: { createWorker: (idioma: string) => Promise<Trabajador> } }
-      if (!ventana.Tesseract) {
-        await new Promise<void>((resolve, reject) => {
-          const script = document.createElement('script')
-          script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
-          script.onload = () => resolve()
-          script.onerror = () => reject(new Error('No se pudo cargar el lector de texto'))
-          document.head.appendChild(script)
-        })
-      }
-      if (!ventana.Tesseract) return null
-      if (!worker) worker = await ventana.Tesseract.createWorker('eng')
-      await worker.setParameters({
-        tessedit_pageseg_mode: '6',
-        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<',
-      })
-
-      const completa = await worker.recognize(contraste(imagen, 1600, true))
-      const deCompleta = extraerCedula(completa.data.text ?? '')
-      if (deCompleta) return deCompleta
-
-      const franja = await worker.recognize(contraste(imagen, 1800, false))
-      return extraerCedula(franja.data.text ?? '')
+      const barras = await leerBarras(cuadro(imagen, 1800))
+      const deBarras = lecturaDeBarras(barras)
+      if (deBarras) return deBarras
+      await asegurarOcr()
+      return leerMrz(imagen)
     }
 
     procesarRef.current = async (imagen) => {
-      if (ocupado.current) return
+      const limite = Date.now() + 2000
+      while (ocupado.current && activo && Date.now() < limite) {
+        await new Promise((resolve) => window.setTimeout(resolve, 40))
+      }
+      if (!activo || ocupado.current) return
       ocupado.current = true
       pausaHasta.current = Date.now() + 12000
-      setMensaje('Leyendo la foto…')
+      decir('Leyendo la foto…')
       try {
         const texto = await leerImagen(imagen)
         if (!activo) return
         if (!texto) {
-          setMensaje('No se leyeron las tres líneas. Acerca la foto, sin reflejo, hasta que se vean nítidas.')
+          decir('No se leyeron las tres líneas. Acerca la foto, sin reflejo, hasta que se vean nítidas.')
           return
         }
-        await registrar(texto)
-        pausaHasta.current = Date.now() + 2200
+        await registrar(texto, false)
+        inicio.valor = Date.now()
+        seguir.valor = true
+        setAgotado(false)
       } catch (cause) {
         const texto = errorMessage(cause, 'No se pudo leer la cédula')
         if (/ya ingresó/i.test(texto)) {
-          setMensaje('Esa persona ya ingresó.')
-          pausaHasta.current = Date.now() + 2200
+          decir('Esa persona ya ingresó a este evento.')
         } else {
           estadoRef.current(texto, true)
-          setMensaje(texto)
+          decir(texto)
         }
       } finally {
         ocupado.current = false
+        pausaHasta.current = Date.now() + 1600
       }
-    }
-
-    async function leer() {
-      if (!video) return null
-      const texto = await textoDeCodigo(cuadro(video, 1600, true), true)
-      const delCodigo = texto ? extraerCedula(texto) : null
-      if (delCodigo) return delCodigo
-      if (fallos.current % 2 === 1) {
-        const leido = await lineas()
-        return leido ? extraerCedula(leido) : null
-      }
-      return null
     }
 
     function programar(espera: number) {
       timer = window.setTimeout(() => void ciclo(), espera)
     }
 
-    async function ciclo() {
+    reanudarRef.current = () => {
       if (!activo) return
+      omitidas.clear()
+      seguir.valor = true
+      inicio.valor = Date.now()
+      setAgotado(false)
+      decir('Enfoca el código de la cédula amarilla o las tres líneas de la nueva.')
+      window.clearTimeout(timer)
+      programar(60)
+    }
+
+    async function ciclo() {
+      if (!activo || !seguir.valor) return
       if (ocupado.current || !stream || Date.now() < pausaHasta.current || !video?.videoWidth) {
-        programar(140)
+        programar(120)
         return
       }
       ocupado.current = true
-      let espera = 50
+      let espera = 70
+      let continuar = true
       try {
-        const texto = await leer()
-        if (!activo) return
-        if (texto) {
-          fallos.current = 0
-          await registrar(texto)
-          pausaHasta.current = Date.now() + 2200
-          espera = 2200
-          return
+        const barras = await leerBarras(cuadro(video, 1600))
+        if (!activo || !seguir.valor) return
+        const deBarras = lecturaDeBarras(barras)
+        if (deBarras) {
+          const resultado = await registrar(deBarras, true)
+          if (resultado === 'ok' || resultado === 'repetida') {
+            inicio.valor = Date.now()
+            pausaHasta.current = Date.now() + 2200
+            espera = 2200
+            return
+          }
         }
-        fallos.current += 1
+        if (barras.qr && /^https?:/i.test(barras.qr.trim())) {
+          decir('Ese QR no trae el número. Enfoca las tres líneas de abajo o escribe el documento.')
+        }
+        if (worker && Date.now() >= proximaMrz) {
+          proximaMrz = Date.now() + 2500
+          const mrz = await leerMrz(video)
+          if (mrz) {
+            const resultado = await registrar(mrz, true)
+            if (resultado === 'ok' || resultado === 'repetida') {
+              inicio.valor = Date.now()
+              pausaHasta.current = Date.now() + 2200
+              espera = 2200
+              return
+            }
+          }
+        }
+        if (Date.now() - inicio.valor > ESPERA_LECTURA) {
+          seguir.valor = false
+          continuar = false
+          setAgotado(true)
+          decir('No se leyó a tiempo. Reintenta, toma una foto de las tres líneas o escribe el número.')
+        }
       } catch (cause) {
         const texto = errorMessage(cause, 'No se pudo leer la cédula')
         if (/ya ingresó/i.test(texto)) {
-          setMensaje('Esa persona ya ingresó.')
+          decir('Esa persona ya ingresó a este evento.')
           pausaHasta.current = Date.now() + 2200
           espera = 2200
         } else {
           estadoRef.current(texto, true)
-          pausaHasta.current = Date.now() + 1600
-          espera = 1600
+          decir(texto)
+          pausaHasta.current = Date.now() + 1800
+          espera = 1800
         }
       } finally {
         ocupado.current = false
-        if (activo) programar(espera)
+        if (activo && seguir.valor && continuar) programar(espera)
       }
     }
 
     void (async () => {
       try {
-        setMensaje('Preparando la cámara…')
+        decir('Preparando la cámara…')
+        setAgotado(false)
+        setZoom(1)
+        setZoomRango(null)
+        setTieneLuz(false)
+        setLuz(false)
         await cargarLector()
+        void asegurarOcr()
         if (!activo) return
+        const pedido = {
+          audio: false,
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 1920, min: 1280 },
+            height: { ideal: 1080, min: 720 },
+            frameRate: { ideal: 30 },
+          },
+        }
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: {
-              facingMode: facing,
-              width: { ideal: 1920, min: 1280 },
-              height: { ideal: 1080, min: 720 },
-            },
-          })
+          stream = await navigator.mediaDevices.getUserMedia(pedido)
         } catch {
-          const otra = facing === 'environment' ? 'user' : 'environment'
           stream = await navigator.mediaDevices.getUserMedia({
             audio: false,
-            video: {
-              facingMode: otra,
-              width: { ideal: 1920, min: 1280 },
-              height: { ideal: 1080, min: 720 },
-            },
+            video: { facingMode: facing === 'environment' ? 'user' : 'environment' },
           })
         }
         if (!activo) {
@@ -414,10 +515,16 @@ export function Puerta({
         const track = stream.getVideoTracks()[0]
         const capacidades = track.getCapabilities?.() as {
           focusMode?: string[]
+          exposureMode?: string[]
+          whiteBalanceMode?: string[]
           exposureCompensation?: { min: number; max: number }
+          torch?: boolean
+          zoom?: { min?: number; max?: number; step?: number }
         }
-        const ajustes: Record<string, string | number>[] = []
+        const ajustes: Record<string, string | number | boolean>[] = []
         if (capacidades?.focusMode?.includes('continuous')) ajustes.push({ focusMode: 'continuous' })
+        if (capacidades?.exposureMode?.includes('continuous')) ajustes.push({ exposureMode: 'continuous' })
+        if (capacidades?.whiteBalanceMode?.includes('continuous')) ajustes.push({ whiteBalanceMode: 'continuous' })
         if (capacidades?.exposureCompensation) {
           const { min, max } = capacidades.exposureCompensation
           ajustes.push({ exposureCompensation: Math.min(max, Math.max(min, 0)) })
@@ -425,16 +532,31 @@ export function Puerta({
         if (ajustes.length > 0) {
           await track.applyConstraints({ advanced: ajustes } as unknown as MediaTrackConstraints).catch(() => undefined)
         }
-        setMensaje('Si la cédula está en una pantalla, usa Tomar foto.')
+        if (capacidades?.torch) setTieneLuz(true)
+        if (capacidades?.zoom && typeof capacidades.zoom.max === 'number' && capacidades.zoom.max > 1) {
+          setZoomRango({
+            min: capacidades.zoom.min ?? 1,
+            max: Math.min(capacidades.zoom.max, 3),
+            step: capacidades.zoom.step && capacidades.zoom.step > 0 ? capacidades.zoom.step : 0.1,
+          })
+        }
+        inicio.valor = Date.now()
+        decir('Enfoca el código de la cédula amarilla o las tres líneas de la nueva.')
         programar(60)
       } catch (cause) {
-        if (activo) estadoRef.current(errorMessage(cause, 'No se pudo abrir la cámara.'), true)
+        if (activo) {
+          const texto = errorMessage(cause, 'No se pudo abrir la cámara.')
+          estadoRef.current(texto, true)
+          decir(texto)
+        }
       }
     })()
 
     return () => {
       activo = false
+      seguir.valor = false
       procesarRef.current = async () => undefined
+      reanudarRef.current = () => undefined
       window.clearTimeout(timer)
       void worker?.terminate()
       stream?.getTracks().forEach((track) => track.stop())
@@ -442,6 +564,12 @@ export function Puerta({
       if (video) video.srcObject = null
     }
   }, [abierta, eventoId, token, facing])
+
+  async function aplicar(ajustes: Record<string, number | boolean>) {
+    const track = streamRef.current?.getVideoTracks()[0]
+    if (!track) return
+    await track.applyConstraints({ advanced: [ajustes] } as unknown as MediaTrackConstraints).catch(() => undefined)
+  }
 
   async function tomarFoto() {
     const track = streamRef.current?.getVideoTracks()[0]
@@ -488,27 +616,94 @@ export function Puerta({
   if (!abierta) return null
 
   return (
-    <div className="overflow-hidden rounded-2xl bg-neutral-950 text-white">
-      <div className="relative h-44 sm:h-56">
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
-          className="h-full w-full bg-neutral-950 object-cover"
-        />
-        <div className="pointer-events-none absolute inset-3 rounded-xl border-2 border-white/90" aria-hidden="true" />
-        <p className="absolute inset-x-0 bottom-0 bg-neutral-950/70 px-3 py-2 text-xs font-semibold">
+    <div className="fixed inset-0 z-[60] flex h-dvh flex-col bg-neutral-950 text-white overscroll-none">
+      <video ref={videoRef} autoPlay playsInline muted className="absolute inset-0 h-full w-full bg-neutral-950 object-cover" />
+      <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_bottom,rgba(0,0,0,0.55),transparent_22%,transparent_62%,rgba(0,0,0,0.72))]" />
+      <header className="relative z-10 flex items-center justify-between gap-3 px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
+        <button
+          type="button"
+          className="inline-flex min-h-11 touch-manipulation items-center gap-2 rounded-full bg-white px-4 text-sm font-bold text-neutral-950 select-none"
+          onClick={onCerrar}
+        >
+          <X size={18} weight="bold" />
+          Cerrar
+        </button>
+        <div className="flex gap-2">
+          {tieneLuz && (
+            <button
+              type="button"
+              aria-pressed={luz}
+              className="grid size-11 touch-manipulation place-items-center rounded-full bg-white text-neutral-950 select-none"
+              onClick={() => {
+                const siguiente = !luz
+                setLuz(siguiente)
+                void aplicar({ torch: siguiente })
+              }}
+            >
+              <Flashlight size={20} weight={luz ? 'fill' : 'bold'} />
+              <span className="sr-only">{luz ? 'Apagar luz' : 'Encender luz'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="grid size-11 touch-manipulation place-items-center rounded-full bg-white text-neutral-950 select-none"
+            onClick={() => onFacing(facing === 'environment' ? 'user' : 'environment')}
+          >
+            <CameraRotate size={20} weight="bold" />
+            <span className="sr-only">{facing === 'environment' ? 'Usar cámara frontal' : 'Usar cámara trasera'}</span>
+          </button>
+        </div>
+      </header>
+      <div className="relative z-10 flex flex-1 items-center justify-center px-6">
+        <div className="aspect-[1.7/1] w-full max-w-lg rounded-[1.25rem] border-2 border-white shadow-[0_0_0_999px_rgba(0,0,0,0.28)]" />
+      </div>
+      <footer className="relative z-10 space-y-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <p className="text-center text-sm font-semibold text-white" role="status">
           {mensaje}
         </p>
-      </div>
-      <div className="space-y-2 p-3">
-        <PrimaryButton type="button" className="w-full" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
-          <span className="inline-flex items-center gap-2">
-            <Camera size={18} weight="fill" />
-            {fotoPendiente ? 'Leyendo foto…' : 'Tomar foto'}
-          </span>
-        </PrimaryButton>
+        {zoomRango && (
+          <label className="block px-2">
+            <span className="mb-1 block text-center text-xs font-bold text-white/80">Zoom</span>
+            <input
+              type="range"
+              min={zoomRango.min}
+              max={zoomRango.max}
+              step={zoomRango.step}
+              value={zoom}
+              className="w-full accent-red-sinova"
+              onChange={(event) => {
+                const valor = Number(event.target.value)
+                setZoom(valor)
+                void aplicar({ zoom: valor })
+              }}
+            />
+          </label>
+        )}
+        <div className="grid grid-cols-2 gap-2">
+          {agotado ? (
+            <PrimaryButton type="button" onClick={() => reanudarRef.current()}>
+              Reintentar
+            </PrimaryButton>
+          ) : (
+            <PrimaryButton type="button" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
+              <span className="inline-flex items-center gap-2">
+                <Camera size={18} weight="fill" />
+                {fotoPendiente ? 'Leyendo…' : 'Tomar foto'}
+              </span>
+            </PrimaryButton>
+          )}
+          <GhostButton type="button" onClick={onManual}>
+            Escribir número
+          </GhostButton>
+        </div>
+        {agotado && (
+          <GhostButton type="button" className="w-full" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
+            <span className="inline-flex items-center gap-2">
+              <Camera size={18} weight="fill" />
+              {fotoPendiente ? 'Leyendo…' : 'Tomar foto'}
+            </span>
+          </GhostButton>
+        )}
         <input
           ref={archivoRef}
           type="file"
@@ -517,21 +712,7 @@ export function Puerta({
           className="sr-only"
           onChange={(event) => void alElegirFoto(event)}
         />
-        <div className="flex gap-2">
-        <GhostButton type="button" className="flex-1 bg-white" onClick={() => onFacing(facing === 'environment' ? 'user' : 'environment')}>
-          <span className="inline-flex items-center gap-2">
-            <CameraRotate size={18} weight="bold" />
-            {facing === 'environment' ? 'Trasera' : 'Frontal'}
-          </span>
-        </GhostButton>
-        <GhostButton type="button" className="flex-1 bg-white" onClick={onCerrar}>
-          <span className="inline-flex items-center gap-2">
-            <Stop size={16} weight="fill" />
-            Detener
-          </span>
-        </GhostButton>
-        </div>
-      </div>
+      </footer>
     </div>
   )
 }
@@ -545,14 +726,7 @@ export function BotonPuerta({
   disabled: boolean
   onClick: () => void
 }) {
-  return abierta ? (
-    <GhostButton type="button" className="w-full sm:w-auto" onClick={onClick}>
-      <span className="inline-flex items-center gap-2">
-        <Stop size={16} weight="fill" />
-        Detener
-      </span>
-    </GhostButton>
-  ) : (
+  return abierta ? null : (
     <PrimaryButton type="button" className="w-full sm:w-auto" disabled={disabled} onClick={onClick}>
       <span className="inline-flex items-center gap-2">
         <Scan size={16} weight="bold" />
