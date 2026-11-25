@@ -85,13 +85,14 @@ function cuadro(
     height?: number
   },
   maximo: number,
+  completo: boolean,
 ) {
   const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
   const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
-  const recorteX = Math.round(ancho * 0.04)
-  const recorteY = Math.round(alto * 0.22)
-  const recorteAncho = Math.max(1, Math.round(ancho * 0.92))
-  const recorteAlto = Math.max(1, Math.round(alto * 0.56))
+  const recorteX = completo ? 0 : Math.round(ancho * 0.04)
+  const recorteY = completo ? 0 : Math.round(alto * 0.22)
+  const recorteAncho = completo ? ancho : Math.max(1, Math.round(ancho * 0.92))
+  const recorteAlto = completo ? alto : Math.max(1, Math.round(alto * 0.56))
   const escala = Math.min(1, maximo / recorteAncho)
   const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
   const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
@@ -152,7 +153,7 @@ export function Puerta({
   const ocupado = useRef(false)
   const pausaHasta = useRef(0)
   const fallos = useRef(0)
-  const [mensaje, setMensaje] = useState('Encuadra el código de barras del reverso.')
+  const [mensaje, setMensaje] = useState('Encuadra el código completo. Si está en una pantalla, súbele el brillo.')
 
   eventoRef.current = eventoId
   tokenRef.current = token
@@ -199,14 +200,14 @@ export function Puerta({
         worker = await ventana.Tesseract.createWorker('eng')
         await worker.setParameters({ tessedit_pageseg_mode: '6' })
       }
-      const reconocimiento = await worker.recognize(cuadro(video, 1100))
+      const reconocimiento = await worker.recognize(cuadro(video, 1100, true))
       const texto = (reconocimiento.data.text ?? '').trim()
       return texto ? texto.slice(0, 2000) : null
     }
 
     async function leer() {
       if (!video) return null
-      const texto = await textoDeCodigo(cuadro(video, 1280), true)
+      const texto = await textoDeCodigo(cuadro(video, 1280, fallos.current % 2 === 0), true)
       if (texto) return texto
       if (fallos.current > 0 && fallos.current % 4 === 0) return lineas()
       return null
@@ -278,13 +279,20 @@ export function Puerta({
           await video.play().catch(() => undefined)
         }
         const track = stream.getVideoTracks()[0]
-        const capacidades = track.getCapabilities?.() as { focusMode?: string[] }
-        if (capacidades?.focusMode?.includes('continuous')) {
-          await track
-            .applyConstraints({ advanced: [{ focusMode: 'continuous' }] } as unknown as MediaTrackConstraints)
-            .catch(() => undefined)
+        const capacidades = track.getCapabilities?.() as {
+          focusMode?: string[]
+          exposureCompensation?: { min: number; max: number }
         }
-        setMensaje('Encuadra el código de barras del reverso.')
+        const ajustes: Record<string, string | number>[] = []
+        if (capacidades?.focusMode?.includes('continuous')) ajustes.push({ focusMode: 'continuous' })
+        if (capacidades?.exposureCompensation) {
+          const { min, max } = capacidades.exposureCompensation
+          ajustes.push({ exposureCompensation: Math.min(max, Math.max(min, -1)) })
+        }
+        if (ajustes.length > 0) {
+          await track.applyConstraints({ advanced: ajustes } as unknown as MediaTrackConstraints).catch(() => undefined)
+        }
+        setMensaje('Encuadra el código completo. Si está en una pantalla, súbele el brillo.')
         programar(60)
       } catch (cause) {
         if (activo) estadoRef.current(errorMessage(cause, 'No se pudo abrir la cámara.'), true)
@@ -313,7 +321,7 @@ export function Puerta({
           className="aspect-[3/4] w-full bg-neutral-950 object-cover sm:aspect-video"
         />
         <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-          <div className="absolute top-[22%] right-[4%] left-[4%] h-[56%] rounded-xl border-2 border-white shadow-[0_0_0_999px_rgba(0,0,0,0.42)]" />
+          <div className="absolute top-[8%] right-[5%] bottom-[8%] left-[5%] rounded-xl border-2 border-white" />
         </div>
         <p className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-4 pt-10 pb-4 text-sm font-semibold">
           {mensaje}
