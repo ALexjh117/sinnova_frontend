@@ -12,7 +12,7 @@ import {
   Td,
   TextInput,
 } from '@/components/panel/ui'
-import { api, collectPages, downloadFile, errorMessage } from '@/lib/api'
+import { ApiError, api, collectPages, downloadFile, errorMessage, type LecturaCodigo } from '@/lib/api'
 import { formatFecha, formatHora } from '@/lib/fecha'
 import { useSession } from '@/lib/session'
 import { TIPOS_DOCUMENTO, type Asistencia, type Data, type Evento, type Page } from '@/types/account'
@@ -43,6 +43,13 @@ export default function Asistencia() {
   const [total, setTotal] = useState(0)
   const [exporting, setExporting] = useState(false)
   const [aviso, setAviso] = useState<string | null>(null)
+  const [codigoLibre, setCodigoLibre] = useState<LecturaCodigo | null>(null)
+  const [vinculo, setVinculo] = useState({
+    tipoDocumento: 'CC',
+    numeroDocumento: '',
+    nombres: '',
+    apellidos: '',
+  })
 
   useEffect(() => {
     if (!aviso) return
@@ -62,6 +69,11 @@ export default function Asistencia() {
       setParams({ evento: String(eventos[0].id) })
     }
   }, [eventoId, eventos, setParams])
+
+  useEffect(() => {
+    if (!eventoId || puertaAbierta || codigoLibre || manualOpen) return
+    inputRef.current?.focus()
+  }, [eventoId, puertaAbierta, codigoLibre, manualOpen])
 
   useEffect(() => {
     if (!token || !eventoId) {
@@ -102,6 +114,16 @@ export default function Asistencia() {
           : `Registrado: ${response.data.persona?.fullName ?? 'asistencia'}`,
       )
     } catch (cause) {
+      if (cause instanceof ApiError && cause.code === 'E_CODIGO_SIN_USUARIO') {
+        setCodigoLibre(
+          cause.lectura ?? {
+            formato: 'DESCONOCIDO',
+            contenido: String(body.lecturaCruda ?? ''),
+            visible: String(body.lecturaCruda ?? ''),
+          },
+        )
+        setManualOpen(false)
+      }
       setError(errorMessage(cause, 'No se pudo registrar la asistencia'))
     } finally {
       setBusy(false)
@@ -120,6 +142,41 @@ export default function Asistencia() {
   function porManual(event: FormEvent) {
     event.preventDefault()
     void registrar({ metodo: 'manual', ...manual })
+  }
+
+  async function asociar(event: FormEvent) {
+    event.preventDefault()
+    if (!token || !eventoId || !codigoLibre) return
+    setBusy(true)
+    setError(null)
+    setOk(null)
+
+    try {
+      const response = await api<Data<Asistencia>>(`/api/v1/eventos/${eventoId}/asistencias/asociar`, {
+        method: 'POST',
+        token,
+        body: JSON.stringify({
+          lecturaCruda: codigoLibre.contenido,
+          formato: codigoLibre.formato,
+          ...vinculo,
+        }),
+      })
+      setUltima(response.data)
+      setPage(1)
+      setCodigoLibre(null)
+      setVinculo({ tipoDocumento: 'CC', numeroDocumento: '', nombres: '', apellidos: '' })
+      setAviso(response.data.persona?.fullName ?? 'La entrada quedó guardada')
+      const codigo = response.data.constancia?.codigoVerificacion
+      setOk(
+        codigo
+          ? `Registrado: ${response.data.persona?.fullName ?? 'asistencia'}. Código ${codigo}`
+          : `Registrado: ${response.data.persona?.fullName ?? 'asistencia'}`,
+      )
+    } catch (cause) {
+      setError(errorMessage(cause, 'No se pudo asociar el código'))
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function exportar() {
@@ -165,6 +222,11 @@ export default function Asistencia() {
         facing={facing}
         onFacing={setFacing}
         onCerrar={() => setPuertaAbierta(false)}
+        onSinUsuario={(lectura) => {
+          setCodigoLibre(lectura)
+          setManualOpen(false)
+          setError('El código fue leído, pero no se encontró un usuario asociado.')
+        }}
         onManual={() => {
           setPuertaAbierta(false)
           setManualOpen(true)
@@ -242,17 +304,63 @@ export default function Asistencia() {
         </GhostButton>
       </div>
 
-      <form className="hidden md:block" onSubmit={porCodigo}>
-        <Field label="Lector de código">
+      <form onSubmit={porCodigo}>
+        <Field label="Lector USB o código escrito">
           <TextInput
             ref={inputRef}
             disabled={!eventoId}
             value={lectura}
-            placeholder="El lector escribe aquí y envía Enter"
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            placeholder="Cédula, carné o QR. El lector envía Enter"
             onChange={(event) => setLectura(event.target.value)}
           />
         </Field>
       </form>
+
+      {codigoLibre && (
+        <form className="grid gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 sm:grid-cols-2" onSubmit={(event) => void asociar(event)}>
+          <div className="sm:col-span-2">
+            <p className="text-sm font-extrabold text-amber-950">Código leído sin usuario asociado</p>
+            <p className="mt-1 text-sm font-medium text-amber-900">
+              Formato {codigoLibre.formato}. Asocia este identificador a la persona. La próxima lectura del mismo código la reconocerá.
+            </p>
+            <p className="mt-2 break-all rounded-xl bg-white px-3 py-2 font-mono text-sm text-neutral-800">{codigoLibre.visible}</p>
+          </div>
+          <Field label="Tipo de documento">
+            <SelectInput
+              value={vinculo.tipoDocumento}
+              onChange={(event) => setVinculo({ ...vinculo, tipoDocumento: event.target.value })}
+            >
+              {TIPOS_DOCUMENTO.map((tipo) => (
+                <option key={tipo}>{tipo}</option>
+              ))}
+            </SelectInput>
+          </Field>
+          <Field label="Número">
+            <TextInput
+              required
+              value={vinculo.numeroDocumento}
+              onChange={(event) => setVinculo({ ...vinculo, numeroDocumento: event.target.value })}
+            />
+          </Field>
+          <Field label="Nombres">
+            <TextInput value={vinculo.nombres} onChange={(event) => setVinculo({ ...vinculo, nombres: event.target.value })} />
+          </Field>
+          <Field label="Apellidos">
+            <TextInput value={vinculo.apellidos} onChange={(event) => setVinculo({ ...vinculo, apellidos: event.target.value })} />
+          </Field>
+          <div className="flex gap-2 sm:col-span-2">
+            <PrimaryButton type="submit" disabled={busy || !eventoId}>
+              Asociar y registrar
+            </PrimaryButton>
+            <GhostButton type="button" onClick={() => setCodigoLibre(null)}>
+              Descartar
+            </GhostButton>
+          </div>
+        </form>
+      )}
 
       {manualOpen && (
         <form className="grid gap-3 rounded-2xl bg-white p-4 shadow-[0_8px_24px_rgba(15,23,42,0.04)] sm:grid-cols-2" onSubmit={porManual}>

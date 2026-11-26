@@ -1,11 +1,26 @@
 const BASE = import.meta.env.VITE_API_URL || 'http://127.0.0.1:3333'
 
+export type LecturaCodigo = {
+  formato: string
+  contenido: string
+  visible: string
+}
+
 export class ApiError extends Error {
   status: number
+  code: string | null
+  lectura: LecturaCodigo | null
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    code: string | null = null,
+    lectura: LecturaCodigo | null = null,
+  ) {
     super(message)
     this.status = status
+    this.code = code
+    this.lectura = lectura
   }
 }
 
@@ -46,13 +61,15 @@ export async function api<T>(path: string, init: ApiInit = {}): Promise<T> {
 async function toError(response: Response) {
   const body = (await response.json().catch(() => null)) as {
     message?: string
+    code?: string
+    lectura?: LecturaCodigo
     errors?: { message?: string }[]
   } | null
 
   const validation = body?.errors?.find((item) => item.message)?.message
   const message = validation || body?.message || 'No se pudo completar la solicitud'
 
-  return new ApiError(response.status, message)
+  return new ApiError(response.status, message, body?.code ?? null, body?.lectura ?? null)
 }
 
 type Paged<T> = {
