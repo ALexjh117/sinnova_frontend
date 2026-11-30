@@ -165,7 +165,9 @@ function extraerCedula(raw: string) {
   }
   const nombre = upper
     .replace(/[^A-Z<\n\r ]+/g, ' ')
+    .replace(/\s*<\s*<\s*/g, '<<')
     .replace(/[ \t]+/g, '<')
+    .replace(/<{3,}/g, '<<')
     .match(/([A-Z]{2,}(?:<[A-Z]{2,})*)<<([A-Z]{2,}(?:<[A-Z]{2,})*)/)
   if (numero.length >= 6 && nombre) {
     const apellidos = nombre[1].replace(/<+/g, ' ').replace(/\s+/g, ' ').trim()
@@ -204,8 +206,32 @@ function numeroDe(lectura: string) {
 }
 
 const ocrLienzo = document.createElement('canvas')
+const mrzLienzo = document.createElement('canvas')
 
 const FORMATOS_RAPIDOS = ['PDF417', 'QRCode', 'Code128']
+
+function binarizar(
+  ctx: CanvasRenderingContext2D,
+  ancho: number,
+  alto: number,
+  sesgo = 0,
+) {
+  const imagen = ctx.getImageData(0, 0, ancho, alto)
+  const datos = imagen.data
+  let suma = 0
+  for (let i = 0; i < datos.length; i += 4) {
+    suma += 0.299 * datos[i] + 0.587 * datos[i + 1] + 0.114 * datos[i + 2]
+  }
+  const corte = suma / (datos.length / 4) + sesgo
+  for (let i = 0; i < datos.length; i += 4) {
+    const luz = 0.299 * datos[i] + 0.587 * datos[i + 1] + 0.114 * datos[i + 2]
+    const valor = luz < corte ? 0 : 255
+    datos[i] = valor
+    datos[i + 1] = valor
+    datos[i + 2] = valor
+  }
+  ctx.putImageData(imagen, 0, 0)
+}
 
 function contraste(
   origen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
@@ -225,23 +251,32 @@ function contraste(
   const ctx = ocrLienzo.getContext('2d', { willReadFrequently: true })
   if (!ctx) return ocrLienzo
   ctx.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
-  const imagen = ctx.getImageData(0, 0, destinoAncho, destinoAlto)
-  const datos = imagen.data
-  let suma = 0
-  const pixeles = datos.length / 4
-  for (let i = 0; i < datos.length; i += 4) {
-    suma += 0.299 * datos[i] + 0.587 * datos[i + 1] + 0.114 * datos[i + 2]
-  }
-  const corte = suma / pixeles
-  for (let i = 0; i < datos.length; i += 4) {
-    const luz = 0.299 * datos[i] + 0.587 * datos[i + 1] + 0.114 * datos[i + 2]
-    const valor = luz < corte ? 0 : 255
-    datos[i] = valor
-    datos[i + 1] = valor
-    datos[i + 2] = valor
-  }
-  ctx.putImageData(imagen, 0, 0)
+  binarizar(ctx, destinoAncho, destinoAlto)
   return ocrLienzo
+}
+
+/** Las 3 líneas MRZ van abajo del reverso; recorta esa franja y la agranda. */
+function bandaMrz(
+  origen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
+  maximo: number,
+  franja: 'baja' | 'media' = 'baja',
+) {
+  const ancho = origen.videoWidth || origen.width || 1
+  const alto = origen.videoHeight || origen.height || 1
+  const recorteX = Math.round(ancho * 0.03)
+  const recorteY = Math.round(alto * (franja === 'baja' ? 0.58 : 0.45))
+  const recorteAncho = Math.max(1, Math.round(ancho * 0.94))
+  const recorteAlto = Math.max(1, Math.round(alto * (franja === 'baja' ? 0.38 : 0.48)))
+  const escala = Math.min(2.2, Math.max(1, maximo / recorteAncho))
+  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
+  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
+  mrzLienzo.width = destinoAncho
+  mrzLienzo.height = destinoAlto
+  const ctx = mrzLienzo.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return mrzLienzo
+  ctx.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
+  binarizar(ctx, destinoAncho, destinoAlto, franja === 'baja' ? -8 : 0)
+  return mrzLienzo
 }
 
 function cuadro(
@@ -518,15 +553,21 @@ export function Puerta({
     }
 
     async function leerMrz(imagen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number }) {
-      if (!worker) return null
-      const reconocimiento = await worker.recognize(contraste(imagen, 1600))
-      return extraerCedula(reconocimiento.data.text ?? '')
+      const listo = await asegurarOcr()
+      if (!listo || !worker) return null
+      const intentos = [bandaMrz(imagen, 1800, 'baja'), bandaMrz(imagen, 1800, 'media'), contraste(imagen, 1600)]
+      for (const lienzo of intentos) {
+        const reconocimiento = await worker.recognize(lienzo)
+        const texto = reconocimiento.data.text ?? ''
+        const extraido = extraerCedula(texto)
+        if (extraido) return extraido
+      }
+      return null
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
       const hallado = await buscarCodigo(imagen, 4)
       if (hallado.codigo) return hallado.codigo
-      await asegurarOcr()
       const mrz = await leerMrz(imagen)
       return mrz ? { formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) } : null
     }
@@ -600,10 +641,13 @@ export function Puerta({
             return
           }
         } else if (hallado.vioBasura) {
-          decir('Se ve el código, acércalo sin reflejo.')
+          decir('Se ve un código, pero la cédula nueva se lee por las 3 líneas de abajo.')
         }
-        if (worker && Date.now() >= proximaMrz) {
-          proximaMrz = Date.now() + 900
+
+        // Cédula nueva: el QR va encriptado. Hay que leer el MRZ con OCR.
+        if (Date.now() >= proximaMrz) {
+          proximaMrz = Date.now() + 650
+          decir('Leyendo las 3 líneas de abajo…')
           const mrz = await leerMrz(video)
           if (mrz) {
             avisoLento = false
@@ -626,9 +670,9 @@ export function Puerta({
             }
           }
         }
-        if (!avisoLento && Date.now() - inicio.valor > 8000) {
+        if (!avisoLento && Date.now() - inicio.valor > 6000) {
           avisoLento = true
-          decir('Centra el código en el recuadro, sin reflejo. La cámara sigue activa.')
+          decir('Cédula nueva: acerca las 3 líneas de abajo al recuadro, sin reflejo.')
         }
       } catch (cause) {
         const texto = errorMessage(cause, 'No se pudo leer la cédula')
