@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { CheckCircle } from '@phosphor-icons/react'
 import { useSearchParams } from 'react-router-dom'
 import { BotonPuerta, Puerta } from '@/components/panel/Puerta'
@@ -22,6 +22,10 @@ export default function Asistencia() {
   const [params, setParams] = useSearchParams()
   const eventoId = params.get('evento') ?? ''
   const inputRef = useRef<HTMLInputElement>(null)
+  const envioRef = useRef(false)
+  const esperaRef = useRef(0)
+  const marcaRef = useRef(0)
+  const previoRef = useRef('')
   const [eventos, setEventos] = useState<Evento[]>([])
   const [lista, setLista] = useState<Asistencia[]>([])
   const [lectura, setLectura] = useState('')
@@ -74,6 +78,8 @@ export default function Asistencia() {
     if (!eventoId || puertaAbierta || codigoLibre || manualOpen) return
     inputRef.current?.focus()
   }, [eventoId, puertaAbierta, codigoLibre, manualOpen])
+
+  useEffect(() => () => window.clearTimeout(esperaRef.current), [])
 
   useEffect(() => {
     if (!token || !eventoId) {
@@ -131,12 +137,45 @@ export default function Asistencia() {
     }
   }
 
-  function porCodigo(event: FormEvent) {
-    event.preventDefault()
-    const lecturaCruda = lectura.trim()
-    if (!lecturaCruda) return
+  function valorDelLector(desdeDom?: string) {
+    const dom = desdeDom ?? ''
+    return dom.length >= previoRef.current.length ? dom : previoRef.current
+  }
+
+  function enviarLectura(raw: string) {
+    const lecturaCruda = sinPuntoDeLector(raw)
+    if (!lecturaCruda || envioRef.current) return
+    envioRef.current = true
+    window.clearTimeout(esperaRef.current)
+    previoRef.current = ''
     setLectura('')
-    void registrar({ metodo: 'codigo_barras', lecturaCruda })
+    if (inputRef.current) inputRef.current.value = ''
+    void registrar({ metodo: 'codigo_barras', lecturaCruda }).finally(() => {
+      envioRef.current = false
+    })
+  }
+
+  function porCodigo(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    window.clearTimeout(esperaRef.current)
+    const campo = event.currentTarget.querySelector('input')
+    enviarLectura(valorDelLector(campo?.value))
+  }
+
+  function alEscribir(event: ChangeEvent<HTMLInputElement>) {
+    const valor = event.target.value
+    const ahora = performance.now()
+    const salto = valor.length - previoRef.current.length
+    const rapido = salto >= 4 || (previoRef.current.length > 0 && ahora - marcaRef.current < 80)
+    marcaRef.current = ahora
+    previoRef.current = valor
+    setLectura(valor)
+    window.clearTimeout(esperaRef.current)
+    if (!rapido || !/\.\s*$/.test(valor) || sinPuntoDeLector(valor).length < 4) return
+    esperaRef.current = window.setTimeout(() => {
+      const actual = valorDelLector(inputRef.current?.value)
+      if (/\.\s*$/.test(actual)) enviarLectura(actual)
+    }, 120)
   }
 
   function porManual(event: FormEvent) {
@@ -313,8 +352,8 @@ export default function Asistencia() {
             autoComplete="off"
             autoCapitalize="off"
             spellCheck={false}
-            placeholder="Cédula, carné o QR. El lector envía Enter"
-            onChange={(event) => setLectura(event.target.value)}
+            placeholder="Cédula, carné o QR. El lector cierra con Enter o con un punto"
+            onChange={alEscribir}
           />
         </Field>
       </form>
@@ -484,6 +523,10 @@ export default function Asistencia() {
     </div>
     </>
   )
+}
+
+function sinPuntoDeLector(valor: string) {
+  return valor.replace(/[\r\n]+$/g, '').replace(/(?:\.[ \t]*)+$/g, '').trim()
 }
 
 function horaEntrada(valor: string) {

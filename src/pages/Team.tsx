@@ -11,6 +11,7 @@ import { Navbar } from '@/components/layout/Navbar'
 import { Footer } from '@/components/layout/Footer'
 import fondo from '@/assets/landing/equipo-fondo.jpg'
 import alex from '@/assets/team/alex-chaguendo.jpg'
+import owner from '@/assets/team/product-owner.jpg'
 
 const stacks = [
   { label: 'React', className: 'bg-[#61DAFB]/20 text-[#0B7EA4]', mark: '⚛' },
@@ -107,14 +108,13 @@ export default function Team() {
               </div>
             </div>
 
-            <div className="grid gap-8 lg:grid-cols-2 lg:gap-10">
+            <div className="grid items-start gap-6 sm:grid-cols-2 sm:gap-8">
               <MemberCard
-                featured
                 photo={
                   <img
                     src={alex}
                     alt="Alex Chaguendo"
-                    className="h-full w-full object-cover object-[50%_10%]"
+                    className="h-full w-full object-cover object-[center_28%]"
                   />
                 }
                 badge={<Code size={22} weight="bold" />}
@@ -137,13 +137,12 @@ export default function Team() {
               />
 
               <MemberCard
-                className="lg:mt-10"
                 photo={
-                  <div className="flex h-full w-full items-center justify-center bg-gradient-to-b from-white/20 to-white/5">
-                    <div className="grid size-36 place-items-center rounded-full bg-white/20 text-white ring-4 ring-white/40 backdrop-blur-sm sm:size-40">
-                      <UserFocus size={78} weight="fill" />
-                    </div>
-                  </div>
+                  <img
+                    src={owner}
+                    alt="Product Owner"
+                    className="h-full w-full object-cover object-[center_70%]"
+                  />
                 }
                 badge={<UserFocus size={22} weight="bold" />}
                 name="Product Owner"
@@ -171,8 +170,6 @@ function MemberCard({
   role,
   body,
   footer,
-  featured = false,
-  className = '',
 }: {
   photo: ReactNode
   badge: ReactNode
@@ -180,41 +177,19 @@ function MemberCard({
   role: string
   body: string
   footer: ReactNode
-  featured?: boolean
-  className?: string
 }) {
   return (
-    <article
-      className={`group relative overflow-hidden rounded-[32px] bg-white text-neutral-950 shadow-[0_0_0_1px_rgba(125,211,252,0.28),0_30px_60px_rgba(0,0,0,0.42)] transition duration-500 hover:-translate-y-1.5 hover:shadow-[0_0_0_1px_rgba(125,211,252,0.45),0_36px_70px_rgba(0,0,0,0.5)] ${className}`}
-    >
-      <div className="absolute inset-y-0 left-0 w-[44%] bg-[linear-gradient(160deg,#E10613_0%,#9f0a12_100%)]" />
-      <div className="absolute -left-8 top-10 h-40 w-40 rounded-full bg-white/20 blur-2xl" />
-      <div className="absolute right-8 bottom-8 h-28 w-28 rounded-full bg-sky-300/20 blur-2xl" />
-
-      <div className="relative grid min-h-[360px] grid-cols-[0.92fr_1.08fr] gap-3 p-4 sm:min-h-[380px] sm:p-5">
-        <div className="relative">
-          <div
-            className={`absolute inset-x-2 bottom-0 top-6 overflow-hidden rounded-[26px] shadow-[0_18px_40px_rgba(0,0,0,0.35)] ring-1 ring-white/30 ${
-              featured ? 'bg-neutral-900' : 'bg-white/10'
-            }`}
-          >
-            {photo}
-          </div>
-          <div className="pointer-events-none absolute inset-x-2 bottom-0 top-6 rounded-[26px] ring-1 ring-sky-200/30" />
+    <article className="overflow-hidden rounded-3xl bg-white text-neutral-950 shadow-[0_18px_40px_rgba(0,0,0,0.28)]">
+      <div className="aspect-square overflow-hidden bg-neutral-200">{photo}</div>
+      <div className="p-5">
+        <div className="mb-4 grid size-11 place-items-center rounded-2xl bg-red-sinova text-white">
+          {badge}
         </div>
-
-        <div className="relative z-10 flex flex-col justify-center py-4 pr-1">
-          <div className="mb-5 ml-auto grid size-12 place-items-center rounded-2xl bg-red-sinova text-white shadow-[0_10px_24px_rgba(225,6,19,0.35)] transition group-hover:scale-105">
-            {badge}
-          </div>
-          <h2 className="text-[28px] leading-none font-extrabold tracking-tight">{name}</h2>
-          <p className="mt-2 text-sm font-semibold text-neutral-700">{role}</p>
-          <div className="mt-3 h-0.5 w-14 rounded-full bg-red-sinova" />
-          <p className="mt-4 max-w-[28ch] text-sm leading-relaxed text-neutral-600 italic">
-            {body}
-          </p>
-          <div className="mt-7">{footer}</div>
-        </div>
+        <h2 className="text-2xl leading-none font-extrabold tracking-tight">{name}</h2>
+        <p className="mt-2 text-sm font-semibold text-neutral-700">{role}</p>
+        <div className="mt-3 h-0.5 w-12 rounded-full bg-red-sinova" />
+        <p className="mt-3 text-sm leading-relaxed text-neutral-600">{body}</p>
+        <div className="mt-5">{footer}</div>
       </div>
     </article>
   )

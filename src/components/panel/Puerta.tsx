@@ -18,27 +18,9 @@ type CodigoLeido = { formato: string; contenido: string }
 
 type Rango = { min: number; max: number; step: number }
 
-const FORMATOS = [
-  'PDF417',
-  'QRCode',
-  'MicroQRCode',
-  'rMQRCode',
-  'Aztec',
-  'DataMatrix',
-  'MaxiCode',
-  'Code128',
-  'Code39',
-  'Code93',
-  'Codabar',
-  'EAN-13',
-  'EAN-8',
-  'ITF',
-  'UPC-A',
-  'UPC-E',
-  'DataBar',
-  'DataBarExpanded',
-  'DataBarLimited',
-]
+const IDENTIDAD = ['PDF417', 'QRCode']
+const LINEALES = ['Code128', 'Code39', 'Code93', 'Codabar', 'EAN-13', 'EAN-8', 'ITF', 'DataMatrix', 'Aztec']
+type Pase = 'identidad' | 'lineal' | 'intenso'
 
 const NOMBRE_FORMATO: Record<string, string> = {
   PDF417: 'PDF417',
@@ -61,8 +43,6 @@ const NOMBRE_FORMATO: Record<string, string> = {
   DATABAREXPANDED: 'DATABAR_EXPANDED',
   DATABARLIMITED: 'DATABAR_LIMITED',
 }
-
-const ESPERA_LECTURA = 14000
 
 let lector: Lector | null = null
 let lectorPendiente: Promise<void> | null = null
@@ -126,7 +106,20 @@ function payload(codigo: Simbolo) {
 
 function canonFormato(formato: string) {
   const clave = formato.toUpperCase().replace(/[^A-Z0-9]/g, '')
-  return NOMBRE_FORMATO[clave] ?? 'DESCONOCIDO'
+  return NOMBRE_FORMATO[clave] ?? (clave.slice(0, 40) || 'DESCONOCIDO')
+}
+
+function limpiarContenido(formato: string, texto: string) {
+  const cedula = formato === 'PDF417' || texto.includes('PubDSK_')
+  if (cedula) {
+    return texto.replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F]/g, '').slice(0, 2000)
+  }
+  return texto
+    .replace(/\0/g, '')
+    .replace(/[\u0001-\u001F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 2000)
 }
 
 function extraerCedula(raw: string) {
@@ -199,15 +192,22 @@ function cuadro(
     height?: number
   },
   maximo: number,
+  cobertura = 1,
 ) {
   const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
   const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
-  const escala = Math.min(1, maximo / ancho)
-  const destinoAncho = Math.max(1, Math.round(ancho * escala))
-  const destinoAlto = Math.max(1, Math.round(alto * escala))
+  const coberturaUso = Math.min(1, Math.max(0.55, cobertura))
+  const altoCobertura = coberturaUso === 1 ? 1 : Math.min(1, coberturaUso * 0.82)
+  const recorteAncho = Math.max(1, Math.round(ancho * coberturaUso))
+  const recorteAlto = Math.max(1, Math.round(alto * altoCobertura))
+  const origenX = Math.round((ancho - recorteAncho) / 2)
+  const origenY = Math.round((alto - recorteAlto) / 2)
+  const escala = Math.min(1, maximo / recorteAncho)
+  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
+  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
   if (lienzo.width !== destinoAncho) lienzo.width = destinoAncho
   if (lienzo.height !== destinoAlto) lienzo.height = destinoAlto
-  contexto?.drawImage(origen, 0, 0, destinoAncho, destinoAlto)
+  contexto?.drawImage(origen, origenX, origenY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
   return lienzo
 }
 
@@ -216,31 +216,35 @@ function puntaje(formato: string, texto: string) {
   const upper = texto.toUpperCase()
   if (upper.includes('ICCOL') || texto.includes('<<')) return 90
   if (formato.toUpperCase().includes('PDF417')) return 70
-  if (formato.toUpperCase().includes('QR')) return 40
+  if (formato.toUpperCase().includes('QR')) return 60
   return 50
 }
 
-async function leerCodigo(canvas: HTMLCanvasElement): Promise<CodigoLeido | null> {
+async function leerCodigo(canvas: HTMLCanvasElement, pase: Pase): Promise<CodigoLeido | null> {
   await cargarLector()
   if (!lector || !contexto) return null
   const imagen = contexto.getImageData(0, 0, canvas.width, canvas.height)
+  const intenso = pase === 'intenso'
   const codigos = await lector(imagen, {
-    formats: FORMATOS,
-    tryHarder: true,
-    tryRotate: true,
-    tryInvert: true,
-    tryDenoise: true,
-    textMode: 'Hex',
-    maxNumberOfSymbols: 6,
+    formats: pase === 'lineal' ? LINEALES : IDENTIDAD,
+    tryHarder: intenso,
+    tryRotate: intenso,
+    tryInvert: intenso,
+    tryDenoise: false,
+    tryDownscale: false,
+    textMode: 'Plain',
+    maxNumberOfSymbols: intenso ? 2 : 1,
   })
   let mejor: CodigoLeido | null = null
   let mejorPuntaje = 0
   for (const codigo of codigos) {
-    const texto = payload(codigo).slice(0, 2000)
-    if (!texto.trim() && !texto.includes('PubDSK_')) continue
+    const crudo = payload(codigo)
+    const formato = canonFormato(codigo.format ?? '')
+    const texto = limpiarContenido(formato, crudo)
+    if (!texto.trim() && !texto.includes('PubDSK_') && !texto.includes('\0')) continue
     const puntos = puntaje(codigo.format ?? '', texto)
     if (!mejor || puntos > mejorPuntaje) {
-      mejor = { formato: canonFormato(codigo.format ?? ''), contenido: texto }
+      mejor = { formato, contenido: texto }
       mejorPuntaje = puntos
     }
   }
@@ -296,7 +300,6 @@ export function Puerta({
   const procesarRef = useRef<(imagen: CanvasImageSource & { width: number; height: number }) => Promise<void>>(
     async () => undefined,
   )
-  const reanudarRef = useRef<() => void>(() => undefined)
   const vistos = useRef(new Set<string>())
   const eventoRef = useRef(eventoId)
   const tokenRef = useRef(token)
@@ -306,8 +309,8 @@ export function Puerta({
   const ocupado = useRef(false)
   const pausaHasta = useRef(0)
   const [fotoPendiente, setFotoPendiente] = useState(false)
-  const [mensaje, setMensaje] = useState('Enfoca la cédula, el carné o el código QR.')
-  const [agotado, setAgotado] = useState(false)
+  const [mensaje, setMensaje] = useState('Centra el código en el recuadro.')
+  const [tono, setTono] = useState<'busca' | 'ok' | 'aviso'>('busca')
   const [zoom, setZoom] = useState(1)
   const [zoomRango, setZoomRango] = useState<Rango | null>(null)
   const [tieneLuz, setTieneLuz] = useState(false)
@@ -336,25 +339,28 @@ export function Puerta({
     let timer = 0
     let worker: Trabajador | null = null
     let ocrPendiente: Promise<Trabajador | null> | null = null
-    let proximaMrz = 0
     const enviadas = new Set<string>()
     const omitidas = new Set<string>()
     const inicio = { valor: Date.now() }
     const seguir = { valor: true }
+    let paseN = 0
+    let avisoLento = false
 
-    function decir(texto: string) {
+    function decir(texto: string, siguiente: 'busca' | 'ok' | 'aviso' = 'busca') {
       setMensaje((actual) => (actual === texto ? actual : texto))
+      setTono((actual) => (actual === siguiente ? actual : siguiente))
     }
 
     async function registrar(lectura: CodigoLeido, enVivo: boolean) {
-      const lecturaCruda = lectura.contenido
+      const lecturaCruda = limpiarContenido(lectura.formato, lectura.contenido)
       const numero = numeroDe(lecturaCruda)
-      if (enviadas.has(lecturaCruda) || (numero && vistos.current.has(numero))) {
-        decir('Esa persona ya ingresó a este evento.')
-        pausaHasta.current = Date.now() + 2200
+      const firma = `${lectura.formato}:${numero ?? lecturaCruda.replace(/\0/g, '').slice(0, 180)}`
+      if (enviadas.has(firma) || (numero && vistos.current.has(numero))) {
+        decir('Esa persona ya ingresó. Siguiente código.', 'aviso')
+        pausaHasta.current = Date.now() + 1500
         return 'repetida' as const
       }
-      if (enVivo && omitidas.has(lecturaCruda)) return 'omitida' as const
+      if (enVivo && omitidas.has(firma)) return 'omitida' as const
       try {
         const respuesta = await api<Data<Asistencia>>(`/api/v1/eventos/${eventoRef.current}/asistencias`, {
           method: 'POST',
@@ -365,34 +371,36 @@ export function Puerta({
             formato: lectura.formato,
           }),
         })
-        enviadas.add(lecturaCruda)
+        enviadas.add(firma)
         const documento = respuesta.data.persona?.numeroDocumento
         if (documento) vistos.current.add(documento)
         if (numero) vistos.current.add(numero)
         entradaRef.current(respuesta.data)
-        decir('Entrada registrada. Siguiente código.')
+        const nombre = respuesta.data.persona?.fullName
+        decir(nombre ? `Registrado: ${nombre}. Siguiente código.` : 'Entrada registrada. Siguiente código.', 'ok')
         return 'ok' as const
       } catch (cause) {
         if (cause instanceof ApiError && cause.code === 'E_CODIGO_SIN_USUARIO') {
-          omitidas.add(lecturaCruda)
+          omitidas.add(firma)
+          const visible = lecturaCruda.replace(/\0/g, ' ').replace(/\s+/g, ' ').trim()
           const leida = cause.lectura ?? {
             formato: lectura.formato,
             contenido: lecturaCruda,
-            visible: lecturaCruda.replace(/\0/g, '').trim(),
+            visible,
           }
           sinUsuarioRef.current(leida)
-          decir('El código fue leído, pero no se encontró un usuario asociado.')
-          pausaHasta.current = Date.now() + 2800
+          decir('Código leído. Falta asociar a una persona.', 'aviso')
+          pausaHasta.current = Date.now() + 2200
           return 'sin_usuario' as const
         }
         if (/ya ingresó/i.test(errorMessage(cause, ''))) {
-          enviadas.add(lecturaCruda)
+          enviadas.add(firma)
           if (numero) vistos.current.add(numero)
-          decir('Esa persona ya ingresó a este evento.')
-          pausaHasta.current = Date.now() + 2200
+          decir('Esa persona ya ingresó. Siguiente código.', 'aviso')
+          pausaHasta.current = Date.now() + 1500
           return 'repetida' as const
         }
-        if (enVivo) omitidas.add(lecturaCruda)
+        if (enVivo) omitidas.add(firma)
         throw cause
       }
     }
@@ -421,11 +429,11 @@ export function Puerta({
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
-      const codigo = await leerCodigo(cuadro(imagen, 1800))
+      const codigo = await leerCodigo(cuadro(imagen, 1800, 1), 'intenso')
       if (codigo) return codigo
       await asegurarOcr()
       const mrz = await leerMrz(imagen)
-      return mrz ? { formato: 'MRZ', contenido: mrz } : null
+      return mrz ? { formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) } : null
     }
 
     procesarRef.current = async (imagen) => {
@@ -441,20 +449,20 @@ export function Puerta({
         const texto = await leerImagen(imagen)
         if (!activo) return
         if (!texto) {
-          decir('No se leyó el código. Acerca la foto, sin reflejo, hasta que se vea nítido.')
+          decir('No se leyó. Acerca la foto, sin reflejo, hasta que se vea nítida.', 'aviso')
           return
         }
         await registrar(texto, false)
         inicio.valor = Date.now()
+        avisoLento = false
         seguir.valor = true
-        setAgotado(false)
       } catch (cause) {
         const texto = errorMessage(cause, 'No se pudo leer la cédula')
         if (/ya ingresó/i.test(texto)) {
-          decir('Esa persona ya ingresó a este evento.')
+          decir('Esa persona ya ingresó. Siguiente código.', 'aviso')
         } else {
           estadoRef.current(texto, true)
-          decir(texto)
+          decir(texto, 'aviso')
         }
       } finally {
         ocupado.current = false
@@ -466,85 +474,62 @@ export function Puerta({
       timer = window.setTimeout(() => void ciclo(), espera)
     }
 
-    reanudarRef.current = () => {
-      if (!activo) return
-      omitidas.clear()
-      seguir.valor = true
-      inicio.valor = Date.now()
-      setAgotado(false)
-      decir('Enfoca la cédula, el carné o el código QR.')
-      window.clearTimeout(timer)
-      programar(60)
-    }
-
     async function ciclo() {
       if (!activo || !seguir.valor) return
       if (ocupado.current || !stream || Date.now() < pausaHasta.current || !video?.videoWidth) {
-        programar(120)
+        programar(90)
         return
       }
       ocupado.current = true
-      let espera = 70
-      let continuar = true
+      paseN += 1
+      const pase: Pase = paseN % 8 === 0 ? 'intenso' : paseN % 3 === 0 ? 'lineal' : 'identidad'
+      let espera = pase === 'intenso' ? 40 : 55
       try {
-        const codigo = await leerCodigo(cuadro(video, 1600))
+        const codigo = await leerCodigo(
+          cuadro(video, pase === 'intenso' ? 1500 : 1120, pase === 'lineal' ? 0.94 : 0.84),
+          pase,
+        )
         if (!activo || !seguir.valor) return
         if (codigo) {
+          avisoLento = false
           const resultado = await registrar(codigo, true)
-          if (resultado === 'ok' || resultado === 'repetida' || resultado === 'sin_usuario') {
+          if (resultado === 'ok' || resultado === 'repetida' || resultado === 'sin_usuario' || resultado === 'omitida') {
             inicio.valor = Date.now()
-            pausaHasta.current = Date.now() + (resultado === 'sin_usuario' ? 2800 : 2200)
-            espera = resultado === 'sin_usuario' ? 2800 : 2200
+            const pausa = resultado === 'sin_usuario' ? 2200 : resultado === 'omitida' ? 900 : 1500
+            pausaHasta.current = Date.now() + pausa
+            espera = pausa
             return
           }
-        }
-        if (worker && Date.now() >= proximaMrz) {
-          proximaMrz = Date.now() + 2500
-          const mrz = await leerMrz(video)
-          if (mrz) {
-            const resultado = await registrar({ formato: 'MRZ', contenido: mrz }, true)
-            if (resultado === 'ok' || resultado === 'repetida' || resultado === 'sin_usuario') {
-              inicio.valor = Date.now()
-              pausaHasta.current = Date.now() + (resultado === 'sin_usuario' ? 2800 : 2200)
-              espera = resultado === 'sin_usuario' ? 2800 : 2200
-              return
-            }
-          }
-        }
-        if (Date.now() - inicio.valor > ESPERA_LECTURA) {
-          seguir.valor = false
-          continuar = false
-          setAgotado(true)
-          decir('No se leyó el código. Reintenta, toma una foto o escribe el documento.')
+        } else if (!avisoLento && Date.now() - inicio.valor > 10000) {
+          avisoLento = true
+          decir('Centra el código en el recuadro, sin reflejo. La cámara sigue activa.')
         }
       } catch (cause) {
         const texto = errorMessage(cause, 'No se pudo leer la cédula')
         if (/ya ingresó/i.test(texto)) {
-          decir('Esa persona ya ingresó a este evento.')
-          pausaHasta.current = Date.now() + 2200
-          espera = 2200
+          decir('Esa persona ya ingresó. Siguiente código.', 'aviso')
+          pausaHasta.current = Date.now() + 1500
+          espera = 1500
         } else {
           estadoRef.current(texto, true)
-          decir(texto)
-          pausaHasta.current = Date.now() + 1800
-          espera = 1800
+          decir(texto, 'aviso')
+          pausaHasta.current = Date.now() + 1600
+          espera = 1600
         }
       } finally {
         ocupado.current = false
-        if (activo && seguir.valor && continuar) programar(espera)
+        if (activo && seguir.valor) programar(espera)
       }
     }
 
     void (async () => {
       try {
-        decir('Preparando la cámara…')
-        setAgotado(false)
+        decir('Abriendo la cámara…')
         setZoom(1)
         setZoomRango(null)
         setTieneLuz(false)
         setLuz(false)
         await cargarLector()
-        void asegurarOcr()
         if (!activo) return
         const pedido = {
           audio: false,
@@ -580,6 +565,7 @@ export function Puerta({
           exposureCompensation?: { min: number; max: number }
           torch?: boolean
           zoom?: { min?: number; max?: number; step?: number }
+          pointsOfInterest?: boolean
         }
         const ajustes: Record<string, string | number | boolean>[] = []
         if (capacidades?.focusMode?.includes('continuous')) ajustes.push({ focusMode: 'continuous' })
@@ -592,22 +578,33 @@ export function Puerta({
         if (ajustes.length > 0) {
           await track.applyConstraints({ advanced: ajustes } as unknown as MediaTrackConstraints).catch(() => undefined)
         }
+        if (capacidades?.pointsOfInterest) {
+          await track
+            .applyConstraints({ pointsOfInterest: [{ x: 0.5, y: 0.5 }] } as MediaTrackConstraints)
+            .catch(() => undefined)
+        }
         if (capacidades?.torch) setTieneLuz(true)
         if (capacidades?.zoom && typeof capacidades.zoom.max === 'number' && capacidades.zoom.max > 1) {
-          setZoomRango({
+          const rango = {
             min: capacidades.zoom.min ?? 1,
             max: Math.min(capacidades.zoom.max, 3),
             step: capacidades.zoom.step && capacidades.zoom.step > 0 ? capacidades.zoom.step : 0.1,
-          })
+          }
+          const inicial = Math.min(rango.max, Math.max(rango.min, 1.35))
+          setZoomRango(rango)
+          setZoom(inicial)
+          if (inicial > rango.min) {
+            await track.applyConstraints({ advanced: [{ zoom: inicial }] } as unknown as MediaTrackConstraints).catch(() => undefined)
+          }
         }
         inicio.valor = Date.now()
-        decir('Enfoca la cédula, el carné o el código QR.')
+        decir('Centra el código en el recuadro.')
         programar(60)
       } catch (cause) {
         if (activo) {
           const texto = errorMessage(cause, 'No se pudo abrir la cámara.')
           estadoRef.current(texto, true)
-          decir(texto)
+          decir(texto, 'aviso')
         }
       }
     })()
@@ -616,7 +613,6 @@ export function Puerta({
       activo = false
       seguir.valor = false
       procesarRef.current = async () => undefined
-      reanudarRef.current = () => undefined
       window.clearTimeout(timer)
       void worker?.terminate()
       stream?.getTracks().forEach((track) => track.stop())
@@ -675,14 +671,18 @@ export function Puerta({
 
   if (!abierta) return null
 
+  const control =
+    'grid size-11 touch-manipulation place-items-center rounded-full bg-white text-neutral-950 select-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white'
+
   return (
-    <div className="fixed inset-0 z-[60] flex h-dvh flex-col bg-neutral-950 text-white overscroll-none">
-      <video ref={videoRef} autoPlay playsInline muted className="absolute inset-0 h-full w-full bg-neutral-950 object-cover" />
-      <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(to_bottom,rgba(0,0,0,0.55),transparent_22%,transparent_62%,rgba(0,0,0,0.72))]" />
+    <div className="fixed inset-0 z-[60] flex h-dvh flex-col bg-black text-white overscroll-none">
+      <video ref={videoRef} autoPlay playsInline muted className="absolute inset-0 h-full w-full bg-black object-cover" />
+      <div className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-black/50 to-transparent" />
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-56 bg-gradient-to-t from-black/75 to-transparent" />
       <header className="relative z-10 flex items-center justify-between gap-3 px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <button
           type="button"
-          className="inline-flex min-h-11 touch-manipulation items-center gap-2 rounded-full bg-white px-4 text-sm font-bold text-neutral-950 select-none"
+          className="inline-flex min-h-11 touch-manipulation items-center gap-2 rounded-full bg-white px-4 text-sm font-bold text-neutral-950 select-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
           onClick={onCerrar}
         >
           <X size={18} weight="bold" />
@@ -693,7 +693,7 @@ export function Puerta({
             <button
               type="button"
               aria-pressed={luz}
-              className="grid size-11 touch-manipulation place-items-center rounded-full bg-white text-neutral-950 select-none"
+              className={control}
               onClick={() => {
                 const siguiente = !luz
                 setLuz(siguiente)
@@ -706,7 +706,7 @@ export function Puerta({
           )}
           <button
             type="button"
-            className="grid size-11 touch-manipulation place-items-center rounded-full bg-white text-neutral-950 select-none"
+            className={control}
             onClick={() => onFacing(facing === 'environment' ? 'user' : 'environment')}
           >
             <CameraRotate size={20} weight="bold" />
@@ -714,16 +714,36 @@ export function Puerta({
           </button>
         </div>
       </header>
-      <div className="relative z-10 flex flex-1 items-center justify-center px-6">
-        <div className="aspect-[1.7/1] w-full max-w-lg rounded-[1.25rem] border-2 border-white shadow-[0_0_0_999px_rgba(0,0,0,0.28)]" />
+      <div className="relative z-10 flex flex-1 items-center justify-center px-5">
+        <div className="relative aspect-[4/3] w-[min(88vw,26rem)]">
+          <span className="absolute top-0 left-0 size-10 rounded-tl-2xl border-t-[3px] border-l-[3px] border-red-sinova" />
+          <span className="absolute top-0 right-0 size-10 rounded-tr-2xl border-t-[3px] border-r-[3px] border-red-sinova" />
+          <span className="absolute bottom-0 left-0 size-10 rounded-bl-2xl border-b-[3px] border-l-[3px] border-red-sinova" />
+          <span className="absolute right-0 bottom-0 size-10 rounded-br-2xl border-r-[3px] border-b-[3px] border-red-sinova" />
+          {tono === 'busca' && (
+            <span className="pointer-events-none absolute inset-x-8 top-1/2 h-0.5 -translate-y-1/2 bg-red-sinova motion-safe:animate-pulse" />
+          )}
+        </div>
       </div>
       <footer className="relative z-10 space-y-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
-        <p className="text-center text-sm font-semibold text-white" role="status">
-          {mensaje}
-        </p>
+        <div
+          role="status"
+          aria-live="polite"
+          className={`rounded-2xl px-4 py-3 text-center shadow-[0_10px_24px_rgba(0,0,0,0.28)] ${
+            tono === 'ok' ? 'bg-emerald-700 text-white' : tono === 'aviso' ? 'bg-white text-neutral-950' : 'bg-neutral-950 text-white'
+          }`}
+        >
+          <p className="text-base font-semibold">{mensaje}</p>
+          {tono === 'busca' && (
+            <p className="mt-1 text-sm text-white/80">Cédula, carné, QR o código de barras. La cámara sigue activa.</p>
+          )}
+        </div>
         {zoomRango && (
-          <label className="block px-2">
-            <span className="mb-1 block text-center text-xs font-bold text-white/80">Zoom</span>
+          <label className="block px-1">
+            <span className="mb-1 flex items-center justify-between text-xs font-semibold text-white">
+              Acercar
+              <span>{zoom.toFixed(1)}×</span>
+            </span>
             <input
               type="range"
               min={zoomRango.min}
@@ -740,33 +760,19 @@ export function Puerta({
           </label>
         )}
         <div className="grid grid-cols-2 gap-2">
-          {agotado ? (
-            <PrimaryButton type="button" onClick={() => reanudarRef.current()}>
-              Reintentar
-            </PrimaryButton>
-          ) : (
-            <PrimaryButton type="button" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
-              <span className="inline-flex items-center gap-2">
-                <Camera size={18} weight="fill" />
-                {fotoPendiente ? 'Leyendo…' : 'Tomar foto'}
-              </span>
-            </PrimaryButton>
-          )}
-          <GhostButton type="button" onClick={onManual}>
-            Escribir número
-          </GhostButton>
-        </div>
-        {mensaje.includes('no se encontró') && (
-          <GhostButton type="button" className="w-full" onClick={onCerrar}>
-            Asociar persona
-          </GhostButton>
-        )}
-        {agotado && (
-          <GhostButton type="button" className="w-full" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
+          <PrimaryButton type="button" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
             <span className="inline-flex items-center gap-2">
               <Camera size={18} weight="fill" />
               {fotoPendiente ? 'Leyendo…' : 'Tomar foto'}
             </span>
+          </PrimaryButton>
+          <GhostButton type="button" onClick={onManual}>
+            Escribir número
+          </GhostButton>
+        </div>
+        {mensaje.includes('asociar') && (
+          <GhostButton type="button" className="w-full" onClick={onCerrar}>
+            Asociar persona
           </GhostButton>
         )}
         <input
