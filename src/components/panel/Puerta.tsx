@@ -110,8 +110,32 @@ function textoCodigo(text: string) {
 }
 
 function payload(codigo: Simbolo) {
-  if (codigo.bytes?.length) return bytesATexto(codigo.bytes)
-  return textoCodigo(codigo.text ?? '')
+  const desdeBytes = codigo.bytes?.length ? bytesATexto(codigo.bytes) : ''
+  const desdeTexto = textoCodigo(codigo.text ?? '')
+  const puntaje = (valor: string) => {
+    if (valor.includes('PubDSK_')) return 3
+    if (valor.includes('<<') || valor.toUpperCase().includes('ICCOL')) return 2
+    return valor ? 1 : 0
+  }
+  return puntaje(desdeTexto) > puntaje(desdeBytes) ? desdeTexto : desdeBytes
+}
+
+function esLecturaUtil(texto: string) {
+  if (texto.includes('PubDSK_') || texto.includes('<<') || texto.toUpperCase().includes('ICCOL')) return true
+  let raros = 0
+  for (const ch of texto) {
+    const code = ch.charCodeAt(0)
+    if (code < 32 || code > 126) {
+      if (!'ÁÉÍÓÚÑáéíóúñ'.includes(ch)) raros++
+    }
+  }
+  return raros < 8 && texto.replace(/\0/g, '').trim().length > 0
+}
+
+function firmaEstable(lectura: CodigoLeido) {
+  const mark = lectura.contenido.indexOf('PubDSK_')
+  if (mark >= 0) return lectura.contenido.slice(mark, mark + 140)
+  return `${lectura.formato}:${lectura.contenido.replace(/\0/g, '').slice(0, 180)}`
 }
 
 function canonFormato(formato: string) {
@@ -154,6 +178,14 @@ function numeroDe(lectura: string) {
 }
 
 const ocrLienzo = document.createElement('canvas')
+const bandaLienzo = document.createElement('canvas')
+const bandaContexto = bandaLienzo.getContext('2d', { willReadFrequently: true })
+
+type OpcionesLectura = {
+  formats: string[]
+  tryInvert: boolean
+  tryDenoise: boolean
+}
 
 function contraste(
   origen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
@@ -223,33 +255,114 @@ function puntaje(formato: string, texto: string) {
   return 50
 }
 
-async function leerCodigo(canvas: HTMLCanvasElement): Promise<CodigoLeido | null> {
+function bandaCodigo(
+  origen: CanvasImageSource & {
+    videoWidth?: number
+    naturalWidth?: number
+    width?: number
+    videoHeight?: number
+    naturalHeight?: number
+    height?: number
+  },
+) {
+  const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
+  const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
+  const recorteX = Math.round(ancho * 0.06)
+  const recorteY = Math.round(alto * 0.32)
+  const recorteAncho = Math.max(1, Math.round(ancho * 0.88))
+  const recorteAlto = Math.max(1, Math.round(alto * 0.36))
+  const escala = Math.min(2, Math.max(1, 1400 / recorteAncho))
+  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
+  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
+  if (bandaLienzo.width !== destinoAncho) bandaLienzo.width = destinoAncho
+  if (bandaLienzo.height !== destinoAlto) bandaLienzo.height = destinoAlto
+  bandaContexto?.drawImage(
+    origen,
+    recorteX,
+    recorteY,
+    recorteAncho,
+    recorteAlto,
+    0,
+    0,
+    destinoAncho,
+    destinoAlto,
+  )
+  return bandaLienzo
+}
+
+async function leerCodigo(
+  canvas: HTMLCanvasElement,
+  opciones: OpcionesLectura,
+): Promise<{ codigo: CodigoLeido | null; vioBasura: boolean }> {
   await cargarLector()
-  if (!lector || !contexto) return null
-  const imagen = contexto.getImageData(0, 0, canvas.width, canvas.height)
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  if (!lector || !ctx) return { codigo: null, vioBasura: false }
+  const imagen = ctx.getImageData(0, 0, canvas.width, canvas.height)
   const codigos = await lector(imagen, {
-    formats: FORMATOS,
+    formats: opciones.formats,
     tryHarder: true,
     tryRotate: true,
-    tryInvert: true,
-    tryDenoise: true,
+    tryInvert: opciones.tryInvert,
+    tryDenoise: opciones.tryDenoise,
     textMode: 'Hex',
     maxNumberOfSymbols: 4,
   })
   let mejor: CodigoLeido | null = null
   let mejorPuntaje = 0
+  let vioBasura = false
   for (const codigo of codigos) {
     const crudo = payload(codigo)
     const formato = canonFormato(codigo.format ?? '')
     const texto = limpiarContenido(formato, crudo)
-    if (!texto.trim() && !texto.includes('PubDSK_') && !texto.includes('\0')) continue
+    if (!esLecturaUtil(texto)) {
+      if (texto.replace(/\0/g, '').trim()) vioBasura = true
+      continue
+    }
     const puntos = puntaje(codigo.format ?? '', texto)
     if (!mejor || puntos > mejorPuntaje) {
       mejor = { formato, contenido: texto }
       mejorPuntaje = puntos
     }
   }
-  return mejor
+  return { codigo: mejor, vioBasura }
+}
+
+async function buscarCodigo(
+  origen: CanvasImageSource & {
+    videoWidth?: number
+    naturalWidth?: number
+    width?: number
+    videoHeight?: number
+    naturalHeight?: number
+    height?: number
+  },
+  pasada: number,
+) {
+  const rapido = await leerCodigo(cuadro(origen, 1800), {
+    formats: ['PDF417', 'QRCode'],
+    tryInvert: false,
+    tryDenoise: false,
+  })
+  if (rapido.codigo) return rapido
+
+  const enBanda = await leerCodigo(bandaCodigo(origen), {
+    formats: ['PDF417', 'QRCode'],
+    tryInvert: pasada % 3 === 0,
+    tryDenoise: false,
+  })
+  if (enBanda.codigo || pasada % 5 !== 0) {
+    return { codigo: enBanda.codigo, vioBasura: rapido.vioBasura || enBanda.vioBasura }
+  }
+
+  const amplio = await leerCodigo(bandaCodigo(origen), {
+    formats: FORMATOS,
+    tryInvert: true,
+    tryDenoise: true,
+  })
+  return {
+    codigo: amplio.codigo,
+    vioBasura: rapido.vioBasura || enBanda.vioBasura || amplio.vioBasura,
+  }
 }
 
 async function prepararOcr() {
@@ -343,6 +456,8 @@ export function Puerta({
     const enviadas = new Set<string>()
     const omitidas = new Set<string>()
     let proximaMrz = 0
+    let pasada = 0
+    let previaFirma = ''
     const inicio = { valor: Date.now() }
     const seguir = { valor: true }
     let avisoLento = false
@@ -430,8 +545,8 @@ export function Puerta({
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
-      const codigo = await leerCodigo(cuadro(imagen, 1800))
-      if (codigo) return codigo
+      const hallado = await buscarCodigo(imagen, 5)
+      if (hallado.codigo) return hallado.codigo
       await asegurarOcr()
       const mrz = await leerMrz(imagen)
       return mrz ? { formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) } : null
@@ -484,28 +599,48 @@ export function Puerta({
       ocupado.current = true
       let espera = 80
       try {
-        const codigo = await leerCodigo(cuadro(video, 1600))
+        pasada += 1
+        const hallado = await buscarCodigo(video, pasada)
         if (!activo || !seguir.valor) return
-        if (codigo) {
+        if (hallado.codigo) {
+          const firma = firmaEstable(hallado.codigo)
+          if (firma !== previaFirma) {
+            previaFirma = firma
+            decir('Sostén la cédula un momento.')
+            espera = 140
+            return
+          }
           avisoLento = false
           decir('Código leído. Guardando…')
-          const resultado = await registrar(codigo, true)
+          const resultado = await registrar(hallado.codigo, true)
           if (resultado === 'ok' || resultado === 'repetida' || resultado === 'sin_usuario' || resultado === 'omitida') {
+            previaFirma = ''
             inicio.valor = Date.now()
             const pausa = resultado === 'sin_usuario' ? 1800 : resultado === 'omitida' ? 700 : 900
             pausaHasta.current = Date.now() + pausa
             espera = pausa
             return
           }
+        } else if (hallado.vioBasura) {
+          decir('Se ve el código, pero no se leyó el nombre. Acércalo, sin reflejo.')
         }
         if (worker && Date.now() >= proximaMrz) {
           proximaMrz = Date.now() + 1800
           const mrz = await leerMrz(video)
           if (mrz) {
+            const lectura = { formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) }
+            const firma = firmaEstable(lectura)
+            if (firma !== previaFirma) {
+              previaFirma = firma
+              decir('Sostén la cédula un momento.')
+              espera = 180
+              return
+            }
             avisoLento = false
             decir('Código leído. Guardando…')
-            const resultado = await registrar({ formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) }, true)
+            const resultado = await registrar(lectura, true)
             if (resultado === 'ok' || resultado === 'repetida' || resultado === 'sin_usuario' || resultado === 'omitida') {
+              previaFirma = ''
               inicio.valor = Date.now()
               const pausa = resultado === 'sin_usuario' ? 2200 : resultado === 'omitida' ? 900 : 1200
               pausaHasta.current = Date.now() + pausa
