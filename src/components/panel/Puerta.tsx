@@ -18,9 +18,19 @@ type CodigoLeido = { formato: string; contenido: string }
 
 type Rango = { min: number; max: number; step: number }
 
-const IDENTIDAD = ['PDF417', 'QRCode']
-const LINEALES = ['Code128', 'Code39', 'Code93', 'Codabar', 'EAN-13', 'EAN-8', 'ITF', 'DataMatrix', 'Aztec']
-type Pase = 'identidad' | 'lineal' | 'intenso'
+const FORMATOS = [
+  'PDF417',
+  'QRCode',
+  'Aztec',
+  'DataMatrix',
+  'Code128',
+  'Code39',
+  'Code93',
+  'Codabar',
+  'EAN-13',
+  'EAN-8',
+  'ITF',
+]
 
 const NOMBRE_FORMATO: Record<string, string> = {
   PDF417: 'PDF417',
@@ -192,22 +202,15 @@ function cuadro(
     height?: number
   },
   maximo: number,
-  cobertura = 1,
 ) {
   const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
   const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
-  const coberturaUso = Math.min(1, Math.max(0.55, cobertura))
-  const altoCobertura = coberturaUso === 1 ? 1 : Math.min(1, coberturaUso * 0.82)
-  const recorteAncho = Math.max(1, Math.round(ancho * coberturaUso))
-  const recorteAlto = Math.max(1, Math.round(alto * altoCobertura))
-  const origenX = Math.round((ancho - recorteAncho) / 2)
-  const origenY = Math.round((alto - recorteAlto) / 2)
-  const escala = Math.min(1, maximo / recorteAncho)
-  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
-  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
+  const escala = Math.min(1, maximo / ancho)
+  const destinoAncho = Math.max(1, Math.round(ancho * escala))
+  const destinoAlto = Math.max(1, Math.round(alto * escala))
   if (lienzo.width !== destinoAncho) lienzo.width = destinoAncho
   if (lienzo.height !== destinoAlto) lienzo.height = destinoAlto
-  contexto?.drawImage(origen, origenX, origenY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
+  contexto?.drawImage(origen, 0, 0, destinoAncho, destinoAlto)
   return lienzo
 }
 
@@ -220,20 +223,18 @@ function puntaje(formato: string, texto: string) {
   return 50
 }
 
-async function leerCodigo(canvas: HTMLCanvasElement, pase: Pase): Promise<CodigoLeido | null> {
+async function leerCodigo(canvas: HTMLCanvasElement): Promise<CodigoLeido | null> {
   await cargarLector()
   if (!lector || !contexto) return null
   const imagen = contexto.getImageData(0, 0, canvas.width, canvas.height)
-  const intenso = pase === 'intenso'
   const codigos = await lector(imagen, {
-    formats: pase === 'lineal' ? LINEALES : IDENTIDAD,
-    tryHarder: intenso,
-    tryRotate: intenso,
-    tryInvert: intenso,
-    tryDenoise: false,
-    tryDownscale: false,
-    textMode: 'Plain',
-    maxNumberOfSymbols: intenso ? 2 : 1,
+    formats: FORMATOS,
+    tryHarder: true,
+    tryRotate: true,
+    tryInvert: true,
+    tryDenoise: true,
+    textMode: 'Hex',
+    maxNumberOfSymbols: 4,
   })
   let mejor: CodigoLeido | null = null
   let mejorPuntaje = 0
@@ -341,9 +342,9 @@ export function Puerta({
     let ocrPendiente: Promise<Trabajador | null> | null = null
     const enviadas = new Set<string>()
     const omitidas = new Set<string>()
+    let proximaMrz = 0
     const inicio = { valor: Date.now() }
     const seguir = { valor: true }
-    let paseN = 0
     let avisoLento = false
 
     function decir(texto: string, siguiente: 'busca' | 'ok' | 'aviso' = 'busca') {
@@ -429,7 +430,7 @@ export function Puerta({
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
-      const codigo = await leerCodigo(cuadro(imagen, 1800, 1), 'intenso')
+      const codigo = await leerCodigo(cuadro(imagen, 1800))
       if (codigo) return codigo
       await asegurarOcr()
       const mrz = await leerMrz(imagen)
@@ -481,26 +482,39 @@ export function Puerta({
         return
       }
       ocupado.current = true
-      paseN += 1
-      const pase: Pase = paseN % 8 === 0 ? 'intenso' : paseN % 3 === 0 ? 'lineal' : 'identidad'
-      let espera = pase === 'intenso' ? 40 : 55
+      let espera = 80
       try {
-        const codigo = await leerCodigo(
-          cuadro(video, pase === 'intenso' ? 1500 : 1120, pase === 'lineal' ? 0.94 : 0.84),
-          pase,
-        )
+        const codigo = await leerCodigo(cuadro(video, 1600))
         if (!activo || !seguir.valor) return
         if (codigo) {
           avisoLento = false
+          decir('Código leído. Guardando…')
           const resultado = await registrar(codigo, true)
           if (resultado === 'ok' || resultado === 'repetida' || resultado === 'sin_usuario' || resultado === 'omitida') {
             inicio.valor = Date.now()
-            const pausa = resultado === 'sin_usuario' ? 2200 : resultado === 'omitida' ? 900 : 1500
+            const pausa = resultado === 'sin_usuario' ? 1800 : resultado === 'omitida' ? 700 : 900
             pausaHasta.current = Date.now() + pausa
             espera = pausa
             return
           }
-        } else if (!avisoLento && Date.now() - inicio.valor > 10000) {
+        }
+        if (worker && Date.now() >= proximaMrz) {
+          proximaMrz = Date.now() + 1800
+          const mrz = await leerMrz(video)
+          if (mrz) {
+            avisoLento = false
+            decir('Código leído. Guardando…')
+            const resultado = await registrar({ formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) }, true)
+            if (resultado === 'ok' || resultado === 'repetida' || resultado === 'sin_usuario' || resultado === 'omitida') {
+              inicio.valor = Date.now()
+              const pausa = resultado === 'sin_usuario' ? 2200 : resultado === 'omitida' ? 900 : 1200
+              pausaHasta.current = Date.now() + pausa
+              espera = pausa
+              return
+            }
+          }
+        }
+        if (!avisoLento && Date.now() - inicio.valor > 10000) {
           avisoLento = true
           decir('Centra el código en el recuadro, sin reflejo. La cámara sigue activa.')
         }
@@ -530,6 +544,7 @@ export function Puerta({
         setTieneLuz(false)
         setLuz(false)
         await cargarLector()
+        void asegurarOcr()
         if (!activo) return
         const pedido = {
           audio: false,
@@ -585,17 +600,11 @@ export function Puerta({
         }
         if (capacidades?.torch) setTieneLuz(true)
         if (capacidades?.zoom && typeof capacidades.zoom.max === 'number' && capacidades.zoom.max > 1) {
-          const rango = {
+          setZoomRango({
             min: capacidades.zoom.min ?? 1,
             max: Math.min(capacidades.zoom.max, 3),
             step: capacidades.zoom.step && capacidades.zoom.step > 0 ? capacidades.zoom.step : 0.1,
-          }
-          const inicial = Math.min(rango.max, Math.max(rango.min, 1.35))
-          setZoomRango(rango)
-          setZoom(inicial)
-          if (inicial > rango.min) {
-            await track.applyConstraints({ advanced: [{ zoom: inicial }] } as unknown as MediaTrackConstraints).catch(() => undefined)
-          }
+          })
         }
         inicio.valor = Date.now()
         decir('Centra el código en el recuadro.')
