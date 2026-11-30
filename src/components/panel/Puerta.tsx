@@ -152,18 +152,50 @@ function limpiarContenido(formato: string, texto: string) {
 
 function extraerCedula(raw: string) {
   const upper = raw.toUpperCase().replace(/[«‹]/g, '<')
-  const pegado = upper.replace(/[^A-Z0-9<]/g, '')
-  const doc = pegado.match(/COL([0-9O]{6,12})/)
-  let numero = doc?.[1].replace(/O/g, '0').replace(/^0+/, '') ?? ''
-  if (numero.length > 10) numero = numero.slice(0, 10)
-  const nombre = upper.match(/([A-Z]{2,}(?:\s*<\s*[A-Z]{2,})*)\s*<\s*<\s*([A-Z]{2,}(?:\s*<\s*[A-Z]{2,})*)/)
+  const pegado = upper
+    .replace(/[^A-Z0-9<]/g, '')
+    .replace(/ICCO[I1]/g, 'ICCOL')
+    .replace(/I<CO[I1]/g, 'I<COL')
+  const linea1 = pegado.match(/I[C<]COL([0-9O]{6,9})/)
+  let numero = (linea1?.[1] ?? '').replace(/O/g, '0').replace(/^0+/, '')
+  if (!numero) {
+    const opcional = pegado.match(/[MF<]\d{6}[0-9O]COL([0-9O]{6,12})/)
+    numero = (opcional?.[1] ?? '').replace(/O/g, '0').replace(/^0+/, '')
+    if (numero.length > 10) numero = numero.slice(0, 10)
+  }
+  const nombre = upper
+    .replace(/[^A-Z<\n\r ]+/g, ' ')
+    .replace(/[ \t]+/g, '<')
+    .match(/([A-Z]{2,}(?:<[A-Z]{2,})*)<<([A-Z]{2,}(?:<[A-Z]{2,})*)/)
   if (numero.length >= 6 && nombre) {
     const apellidos = nombre[1].replace(/<+/g, ' ').replace(/\s+/g, ' ').trim()
     const nombres = nombre[2].replace(/<+/g, ' ').replace(/\s+/g, ' ').trim()
     if (apellidos && nombres) return `${numero}|${apellidos}|${nombres}`
   }
+  // Si el OCR armó las 3 líneas del MRZ, mándalas completas al API.
+  if (/I[C<]COL/.test(pegado) && pegado.includes('<<')) return raw.slice(0, 2000)
   if (upper.includes('PubDSK_')) return raw.slice(0, 2000)
   return null
+}
+
+/** El QR de la cédula nueva suele ser una URL sin identidad; no debe tapar el MRZ. */
+function convieneIgnorar(codigo: CodigoLeido) {
+  const texto = codigo.contenido.trim()
+  if (texto.includes('PubDSK_') || texto.includes('<<') || /ICCOL|I<COL/i.test(texto)) return false
+  if (/^(?:CC|CE|PA|PPT|TI)?[\s:.\-]*\d{6,20}$/i.test(texto)) return false
+  if (/^\d{6,12}\|/.test(texto)) return false
+  if (!/^https?:\/\//i.test(texto) && !/registraduria|gov\.co/i.test(texto)) return false
+  try {
+    const url = new URL(texto)
+    const ultimo = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() ?? '')
+    if (/^\d{6,12}$/.test(ultimo)) return false
+    for (const valor of url.searchParams.values()) {
+      if (/^\d{6,12}$/.test(valor.trim())) return false
+    }
+  } catch {
+    return true
+  }
+  return true
 }
 
 function numeroDe(lectura: string) {
@@ -271,9 +303,11 @@ async function leerCodigo(
       if (texto.replace(/\0/g, '').trim()) vioBasura = true
       continue
     }
+    const candidato = { formato, contenido: texto }
+    if (convieneIgnorar(candidato)) continue
     const puntos = puntaje(codigo.format ?? '', texto)
     if (!mejor || puntos > mejorPuntaje) {
-      mejor = { formato, contenido: texto }
+      mejor = candidato
       mejorPuntaje = puntos
     }
   }
@@ -569,7 +603,7 @@ export function Puerta({
           decir('Se ve el código, acércalo sin reflejo.')
         }
         if (worker && Date.now() >= proximaMrz) {
-          proximaMrz = Date.now() + 2500
+          proximaMrz = Date.now() + 900
           const mrz = await leerMrz(video)
           if (mrz) {
             avisoLento = false
