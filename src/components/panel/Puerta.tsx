@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { Camera, CameraRotate, Flashlight, Scan, X } from '@phosphor-icons/react'
+import { createWorker, type Worker } from 'tesseract.js'
 import { GhostButton, PrimaryButton } from '@/components/panel/ui'
 import { ApiError, api, errorMessage } from '@/lib/api'
 import type { Asistencia, Data } from '@/types/account'
@@ -7,12 +8,6 @@ import type { Asistencia, Data } from '@/types/account'
 type Simbolo = { format?: string; bytes?: Uint8Array; text?: string }
 
 type Lector = (image: ImageData, options: Record<string, unknown>) => Promise<Simbolo[]>
-
-type Trabajador = {
-  setParameters: (parametros: Record<string, string>) => Promise<void>
-  recognize: (imagen: HTMLCanvasElement) => Promise<{ data: { text?: string } }>
-  terminate: () => Promise<void>
-}
 
 type CodigoLeido = { formato: string; contenido: string }
 
@@ -150,16 +145,42 @@ function limpiarContenido(formato: string, texto: string) {
     .slice(0, 2000)
 }
 
+function diagnosticarOcr(raw: string) {
+  const upper = raw.toUpperCase()
+  const pegado = upper.replace(/[^A-Z0-9<]/g, '')
+  return {
+    chars: raw.replace(/\s+/g, ' ').trim().slice(0, 120),
+    len: pegado.length,
+    iccol: /ICCO[LI1]|I<CO[LI1]/.test(pegado),
+    flechas: pegado.includes('<<'),
+    lineas: raw.split(/\r?\n/).filter((l) => l.replace(/[^A-Z0-9<]/gi, '').length >= 18).length,
+  }
+}
+
 function extraerCedula(raw: string) {
   const upper = raw.toUpperCase().replace(/[«‹]/g, '<')
   const pegado = upper
-    .replace(/[^A-Z0-9<]/g, '')
+    .replace(/[^A-Z0-9<\n]/g, '')
     .replace(/ICCO[I1]/g, 'ICCOL')
     .replace(/I<CO[I1]/g, 'I<COL')
-  const linea1 = pegado.match(/I[C<]COL([0-9O]{6,9})/)
+
+  // TD1: 3 líneas ~30 chars. Si el OCR las armó, mándalas al API.
+  const lineas = pegado
+    .split(/\n+/)
+    .map((linea) => linea.replace(/[^A-Z0-9<]/g, ''))
+    .filter((linea) => linea.length >= 20)
+  if (lineas.length >= 3) {
+    const bloque = lineas.slice(0, 3).join('\n')
+    if (/I[C<]COL/.test(bloque) || (bloque.includes('<<') && /\d{6}[0-9O][MF<]\d{6}/.test(bloque))) {
+      return bloque.slice(0, 2000)
+    }
+  }
+
+  const compacto = pegado.replace(/\n/g, '')
+  const linea1 = compacto.match(/I[C<]COL([0-9O]{6,9})/)
   let numero = (linea1?.[1] ?? '').replace(/O/g, '0').replace(/^0+/, '')
   if (!numero) {
-    const opcional = pegado.match(/[MF<]\d{6}[0-9O]COL([0-9O]{6,12})/)
+    const opcional = compacto.match(/[MF<]\d{6}[0-9O]COL([0-9O]{6,12})/)
     numero = (opcional?.[1] ?? '').replace(/O/g, '0').replace(/^0+/, '')
     if (numero.length > 10) numero = numero.slice(0, 10)
   }
@@ -174,8 +195,7 @@ function extraerCedula(raw: string) {
     const nombres = nombre[2].replace(/<+/g, ' ').replace(/\s+/g, ' ').trim()
     if (apellidos && nombres) return `${numero}|${apellidos}|${nombres}`
   }
-  // Si el OCR armó las 3 líneas del MRZ, mándalas completas al API.
-  if (/I[C<]COL/.test(pegado) && pegado.includes('<<')) return raw.slice(0, 2000)
+  if (/I[C<]COL/.test(compacto) && compacto.includes('<<')) return raw.slice(0, 2000)
   if (upper.includes('PubDSK_')) return raw.slice(0, 2000)
   return null
 }
@@ -396,18 +416,7 @@ async function buscarCodigo(
 }
 
 async function prepararOcr() {
-  const ventana = window as Window & { Tesseract?: { createWorker: (idioma: string) => Promise<Trabajador> } }
-  if (!ventana.Tesseract) {
-    await new Promise<void>((resolve, reject) => {
-      const script = document.createElement('script')
-      script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
-      script.onload = () => resolve()
-      script.onerror = () => reject(new Error('No se pudo cargar el lector de texto'))
-      document.head.appendChild(script)
-    })
-  }
-  if (!ventana.Tesseract) return null
-  const worker = await ventana.Tesseract.createWorker('eng')
+  const worker = await createWorker('eng')
   await worker.setParameters({
     tessedit_pageseg_mode: '6',
     tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<',
@@ -460,6 +469,7 @@ export function Puerta({
   const modoRef = useRef<ModoPuerta>('vieja')
   const [mensaje, setMensaje] = useState('Centra el código de barras en el recuadro.')
   const [tono, setTono] = useState<'busca' | 'ok' | 'aviso'>('busca')
+  const [logOcr, setLogOcr] = useState('')
   const [zoom, setZoom] = useState(1)
   const [zoomRango, setZoomRango] = useState<Rango | null>(null)
   const [tieneLuz, setTieneLuz] = useState(false)
@@ -486,8 +496,8 @@ export function Puerta({
     setTono('busca')
     setMensaje(
       modo === 'nueva'
-        ? 'Modo cédula nueva: llena el marco grande con las 3 líneas.'
-        : 'Modo cédula vieja: centra el código de barras.',
+        ? 'Cédula nueva: encuadra las 3 líneas del reverso.'
+        : 'Cédula vieja: centra el código de barras.',
     )
   }, [modo, abierta])
 
@@ -497,8 +507,8 @@ export function Puerta({
     const video = videoRef.current
     let stream: MediaStream | null = null
     let timer = 0
-    let worker: Trabajador | null = null
-    let ocrPendiente: Promise<Trabajador | null> | null = null
+    let worker: Worker | null = null
+    let ocrPendiente: Promise<Worker | null> | null = null
     let estadoOcr: EstadoOcr = 'off'
     const enviadas = new Set<string>()
     const omitidas = new Set<string>()
@@ -511,6 +521,11 @@ export function Puerta({
     function decir(texto: string, siguiente: 'busca' | 'ok' | 'aviso' = 'busca') {
       setMensaje((actual) => (actual === texto ? actual : texto))
       setTono((actual) => (actual === siguiente ? actual : siguiente))
+    }
+
+    function anotar(texto: string) {
+      console.info('[puerta-ocr]', texto)
+      setLogOcr(texto)
     }
 
     async function registrar(lectura: CodigoLeido, enVivo: boolean) {
@@ -581,22 +596,21 @@ export function Puerta({
       if (!ocrPendiente) {
         estadoOcr = 'cargando'
         decir('Preparando lector de cédula nueva…')
+        anotar('OCR: cargando tesseract…')
         ocrPendiente = prepararOcr()
           .then((creado) => {
             if (!activo) {
-              void creado?.terminate()
-              return null
-            }
-            if (!creado) {
-              estadoOcr = 'error'
+              void creado.terminate()
               return null
             }
             worker = creado
             estadoOcr = 'listo'
+            anotar('OCR: listo')
             return creado
           })
-          .catch(() => {
+          .catch((error: unknown) => {
             estadoOcr = 'error'
+            anotar(`OCR error: ${error instanceof Error ? error.message : 'falló la carga'}`)
             return null
           })
       }
@@ -605,12 +619,22 @@ export function Puerta({
 
     async function leerMrz(imagen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number }) {
       const listo = await asegurarOcr()
-      if (!listo || !worker) return null
-      // Alterna contraste duro / suave para no congelar con muchos pases.
+      if (!listo || !worker) {
+        anotar('OCR: sin worker')
+        return null
+      }
       const duro = pasada % 2 === 0
       const franja = pasada % 3 === 0 ? 'amplia' : 'centro'
       const reconocimiento = await worker.recognize(bandaMrz(imagen, 2000, franja, duro))
-      return extraerCedula(reconocimiento.data.text ?? '')
+      const crudo = reconocimiento.data.text ?? ''
+      const extraido = extraerCedula(crudo)
+      const diag = diagnosticarOcr(crudo)
+      anotar(
+        extraido
+          ? `OK ${extraido.slice(0, 80)}`
+          : `fail len=${diag.len} iccol=${diag.iccol} <<=${diag.flechas} lineas=${diag.lineas} | ${diag.chars || '(vacío)'}`,
+      )
+      return extraido
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
@@ -619,7 +643,10 @@ export function Puerta({
         return hallado.codigo
       }
       const listo = await asegurarOcr()
-      if (!listo || !worker) return null
+      if (!listo || !worker) {
+        anotar('OCR foto: sin worker')
+        return null
+      }
       for (const lienzo of [
         bandaMrz(imagen, 2200, 'centro', true),
         bandaMrz(imagen, 2200, 'centro', false),
@@ -627,7 +654,14 @@ export function Puerta({
         contraste(imagen, 1800),
       ]) {
         const reconocimiento = await worker.recognize(lienzo)
-        const extraido = extraerCedula(reconocimiento.data.text ?? '')
+        const crudo = reconocimiento.data.text ?? ''
+        const extraido = extraerCedula(crudo)
+        const diag = diagnosticarOcr(crudo)
+        anotar(
+          extraido
+            ? `OK foto ${extraido.slice(0, 80)}`
+            : `fail foto len=${diag.len} iccol=${diag.iccol} <<=${diag.flechas} | ${diag.chars || '(vacío)'}`,
+        )
         if (extraido) return { formato: 'MRZ', contenido: limpiarContenido('MRZ', extraido) }
       }
       return null
@@ -957,84 +991,73 @@ export function Puerta({
         </div>
       </header>
       <div className="relative z-10 flex flex-1 items-center justify-center px-5">
-        {modo === 'vieja' ? (
-          <div className="relative aspect-[4/3] w-[min(88vw,26rem)]">
-            <span className="absolute top-0 left-0 size-10 rounded-tl-2xl border-t-[3px] border-l-[3px] border-red-sinova" />
-            <span className="absolute top-0 right-0 size-10 rounded-tr-2xl border-t-[3px] border-r-[3px] border-red-sinova" />
-            <span className="absolute bottom-0 left-0 size-10 rounded-bl-2xl border-b-[3px] border-l-[3px] border-red-sinova" />
-            <span className="absolute right-0 bottom-0 size-10 rounded-br-2xl border-r-[3px] border-b-[3px] border-red-sinova" />
-            {tono === 'busca' && (
-              <span className="pointer-events-none absolute inset-x-8 top-1/2 h-0.5 -translate-y-1/2 bg-red-sinova motion-safe:animate-pulse" />
-            )}
-          </div>
-        ) : (
-          <div className="relative h-[min(46vh,22rem)] w-[min(96vw,36rem)]">
-            <div className="absolute inset-0 rounded-[1.25rem] border-[3px] border-red-sinova/90 shadow-[0_0_0_999px_rgba(0,0,0,0.45)]" />
-            <span className="absolute top-0 left-0 size-12 rounded-tl-2xl border-t-4 border-l-4 border-red-sinova" />
-            <span className="absolute top-0 right-0 size-12 rounded-tr-2xl border-t-4 border-r-4 border-red-sinova" />
-            <span className="absolute bottom-0 left-0 size-12 rounded-bl-2xl border-b-4 border-l-4 border-red-sinova" />
-            <span className="absolute right-0 bottom-0 size-12 rounded-br-2xl border-r-4 border-b-4 border-red-sinova" />
-            <div className="pointer-events-none absolute inset-x-6 top-[22%] space-y-5">
-              <span className="block h-1 rounded-full bg-red-sinova motion-safe:animate-pulse" />
-              <span className="block h-1 rounded-full bg-red-sinova motion-safe:animate-pulse" />
-              <span className="block h-1 rounded-full bg-red-sinova motion-safe:animate-pulse" />
-            </div>
-            <p className="pointer-events-none absolute inset-x-0 -bottom-9 text-center text-sm font-semibold text-white">
-              Llena este marco con las 3 líneas
-            </p>
-          </div>
-        )}
+        <div
+          className={`relative w-[min(92vw,28rem)] ${
+            modo === 'nueva' ? 'aspect-[16/10]' : 'aspect-[4/3]'
+          }`}
+        >
+          <span className="absolute top-0 left-0 size-9 border-t-2 border-l-2 border-white/90" />
+          <span className="absolute top-0 right-0 size-9 border-t-2 border-r-2 border-white/90" />
+          <span className="absolute bottom-0 left-0 size-9 border-b-2 border-l-2 border-white/90" />
+          <span className="absolute right-0 bottom-0 size-9 border-r-2 border-b-2 border-white/90" />
+        </div>
       </div>
       <footer className="relative z-10 space-y-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
-        <div className="grid grid-cols-2 gap-2 rounded-2xl bg-black/55 p-1">
+        <div className="flex gap-2">
           <button
             type="button"
-            className={`min-h-11 rounded-xl px-3 text-sm font-bold select-none ${
-              modo === 'vieja' ? 'bg-white text-neutral-950' : 'text-white'
+            className={`min-h-10 flex-1 rounded-full px-3 text-sm font-semibold select-none ${
+              modo === 'vieja' ? 'bg-white text-neutral-950' : 'bg-white/15 text-white'
             }`}
             onClick={() => {
               setModo('vieja')
               setTono('busca')
-              setMensaje('Modo cédula vieja: centra el código de barras.')
+              setLogOcr('')
+              setMensaje('Cédula vieja: centra el código de barras.')
             }}
           >
-            Cédula vieja
+            Vieja
           </button>
           <button
             type="button"
-            className={`min-h-11 rounded-xl px-3 text-sm font-bold select-none ${
-              modo === 'nueva' ? 'bg-white text-neutral-950' : 'text-white'
+            className={`min-h-10 flex-1 rounded-full px-3 text-sm font-semibold select-none ${
+              modo === 'nueva' ? 'bg-white text-neutral-950' : 'bg-white/15 text-white'
             }`}
             onClick={() => {
               setModo('nueva')
               setTono('busca')
-              setMensaje('Modo cédula nueva: llena el marco grande con las 3 líneas.')
-              if (zoomRango && zoom < Math.min(zoomRango.max, 1.6)) {
-                const valor = Math.min(zoomRango.max, 1.6)
+              setMensaje('Cédula nueva: encuadra las 3 líneas del reverso.')
+              if (zoomRango && zoom < Math.min(zoomRango.max, 1.5)) {
+                const valor = Math.min(zoomRango.max, 1.5)
                 setZoom(valor)
                 void aplicar({ zoom: valor })
               }
             }}
           >
-            Cédula nueva
+            Nueva
           </button>
         </div>
         <div
           role="status"
           aria-live="polite"
-          className={`rounded-2xl px-4 py-3 text-center shadow-[0_10px_24px_rgba(0,0,0,0.28)] ${
-            tono === 'ok' ? 'bg-emerald-700 text-white' : tono === 'aviso' ? 'bg-white text-neutral-950' : 'bg-neutral-950 text-white'
+          className={`rounded-2xl px-4 py-3 text-center ${
+            tono === 'ok' ? 'bg-emerald-700 text-white' : tono === 'aviso' ? 'bg-white text-neutral-950' : 'bg-black/70 text-white'
           }`}
         >
           <p className="text-base font-semibold">{mensaje}</p>
           {tono === 'busca' && (
-            <p className="mt-1 text-sm text-white/80">
+            <p className="mt-1 text-sm text-white/75">
               {modo === 'nueva'
-                ? 'Acerca el reverso hasta que las 3 líneas se vean grandes en el marco. Linterna si hay poca luz.'
-                : 'Código de barras / carné / QR. Si es cédula nueva, cambia de modo.'}
+                ? 'Pon las 3 líneas dentro del marco. Si no pilla, usa Foto.'
+                : 'Código de barras o carné. Para cédula nueva, toca Nueva.'}
             </p>
           )}
         </div>
+        {modo === 'nueva' && logOcr && (
+          <pre className="max-h-20 overflow-auto rounded-xl bg-black/80 px-3 py-2 text-left text-[11px] leading-snug break-all text-emerald-300">
+            {logOcr}
+          </pre>
+        )}
         {zoomRango && (
           <label className="block px-1">
             <span className="mb-1 flex items-center justify-between text-xs font-semibold text-white">
