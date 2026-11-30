@@ -180,23 +180,38 @@ function extraerCedula(raw: string) {
   return null
 }
 
-/** El QR de la cédula nueva suele ser una URL sin identidad; no debe tapar el MRZ. */
+/**
+ * El QR de la cédula nueva viene cifrado: ZXing lo “lee”, pero no trae identidad.
+ * Si lo mandamos al API, tapa el MRZ y la puerta se queda quieta.
+ * Los QR de carné (número o código corto) sí se aceptan.
+ */
 function convieneIgnorar(codigo: CodigoLeido) {
   const texto = codigo.contenido.trim()
+  if (!texto) return true
   if (texto.includes('PubDSK_') || texto.includes('<<') || /ICCOL|I<COL/i.test(texto)) return false
   if (/^(?:CC|CE|PA|PPT|TI)?[\s:.\-]*\d{6,20}$/i.test(texto)) return false
   if (/^\d{6,12}\|/.test(texto)) return false
-  if (!/^https?:\/\//i.test(texto) && !/registraduria|gov\.co/i.test(texto)) return false
-  try {
-    const url = new URL(texto)
-    const ultimo = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() ?? '')
-    if (/^\d{6,12}$/.test(ultimo)) return false
-    for (const valor of url.searchParams.values()) {
-      if (/^\d{6,12}$/.test(valor.trim())) return false
+
+  const esQr = /QR/i.test(codigo.formato)
+  if (!esQr) return false
+
+  if (/^[A-Z0-9\-_.]{4,48}$/i.test(texto)) return false
+
+  if (/^https?:\/\//i.test(texto) || /registraduria|gov\.co/i.test(texto)) {
+    try {
+      const url = new URL(texto)
+      const ultimo = decodeURIComponent(url.pathname.split('/').filter(Boolean).pop() ?? '')
+      if (/^\d{6,12}$/.test(ultimo) || /^[A-Z0-9\-_]{4,40}$/i.test(ultimo)) return false
+      for (const valor of url.searchParams.values()) {
+        if (/^\d{6,12}$/.test(valor.trim())) return false
+      }
+    } catch {
+      return true
     }
-  } catch {
     return true
   }
+
+  // Binario / base64 / payload biométrico de la cédula nueva.
   return true
 }
 
@@ -394,6 +409,8 @@ async function prepararOcr() {
   return worker
 }
 
+type EstadoOcr = 'off' | 'cargando' | 'listo' | 'error'
+
 export function Puerta({
   eventoId,
   token,
@@ -462,6 +479,7 @@ export function Puerta({
     let timer = 0
     let worker: Trabajador | null = null
     let ocrPendiente: Promise<Trabajador | null> | null = null
+    let estadoOcr: EstadoOcr = 'off'
     const enviadas = new Set<string>()
     const omitidas = new Set<string>()
     let proximaMrz = 0
@@ -536,18 +554,31 @@ export function Puerta({
     }
 
     function asegurarOcr() {
-      if (worker) return Promise.resolve(worker)
+      if (worker) {
+        estadoOcr = 'listo'
+        return Promise.resolve(worker)
+      }
       if (!ocrPendiente) {
+        estadoOcr = 'cargando'
+        decir('Preparando lector de cédula nueva…')
         ocrPendiente = prepararOcr()
           .then((creado) => {
             if (!activo) {
               void creado?.terminate()
               return null
             }
+            if (!creado) {
+              estadoOcr = 'error'
+              return null
+            }
             worker = creado
+            estadoOcr = 'listo'
             return creado
           })
-          .catch(() => null)
+          .catch(() => {
+            estadoOcr = 'error'
+            return null
+          })
       }
       return ocrPendiente
     }
@@ -555,21 +586,23 @@ export function Puerta({
     async function leerMrz(imagen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number }) {
       const listo = await asegurarOcr()
       if (!listo || !worker) return null
-      const intentos = [bandaMrz(imagen, 1800, 'baja'), bandaMrz(imagen, 1800, 'media'), contraste(imagen, 1600)]
-      for (const lienzo of intentos) {
-        const reconocimiento = await worker.recognize(lienzo)
-        const texto = reconocimiento.data.text ?? ''
-        const extraido = extraerCedula(texto)
-        if (extraido) return extraido
-      }
-      return null
+      // Un solo pase rápido: tres Tesseract seguidos congelan la puerta.
+      const franja = pasada % 2 === 0 ? 'baja' : 'media'
+      const reconocimiento = await worker.recognize(bandaMrz(imagen, 1600, franja))
+      return extraerCedula(reconocimiento.data.text ?? '')
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
       const hallado = await buscarCodigo(imagen, 4)
       if (hallado.codigo) return hallado.codigo
-      const mrz = await leerMrz(imagen)
-      return mrz ? { formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) } : null
+      const listo = await asegurarOcr()
+      if (!listo || !worker) return null
+      for (const lienzo of [bandaMrz(imagen, 1800, 'baja'), bandaMrz(imagen, 1800, 'media'), contraste(imagen, 1600)]) {
+        const reconocimiento = await worker.recognize(lienzo)
+        const extraido = extraerCedula(reconocimiento.data.text ?? '')
+        if (extraido) return { formato: 'MRZ', contenido: limpiarContenido('MRZ', extraido) }
+      }
+      return null
     }
 
     procesarRef.current = async (imagen) => {
@@ -620,40 +653,15 @@ export function Puerta({
       let espera = 50
       try {
         pasada += 1
-        const hallado = await buscarCodigo(video, pasada)
-        if (!activo || !seguir.valor) return
-        if (hallado.codigo) {
-          avisoLento = false
-          decir('Código leído. Guardando…')
-          const resultado = await registrar(hallado.codigo, true)
-          if (
-            resultado === 'ok' ||
-            resultado === 'repetida' ||
-            resultado === 'sin_usuario' ||
-            resultado === 'omitida' ||
-            resultado === 'borrosa'
-          ) {
-            inicio.valor = Date.now()
-            const pausa =
-              resultado === 'sin_usuario' ? 1600 : resultado === 'borrosa' ? 500 : resultado === 'omitida' ? 400 : 700
-            pausaHasta.current = Date.now() + pausa
-            espera = pausa
-            return
-          }
-        } else if (hallado.vioBasura) {
-          decir('Se ve un código, pero la cédula nueva se lee por las 3 líneas de abajo.')
-        }
-
-        // Cédula nueva: el QR va encriptado. Hay que leer el MRZ con OCR.
-        if (Date.now() >= proximaMrz) {
-          proximaMrz = Date.now() + 650
-          decir('Leyendo las 3 líneas de abajo…')
-          const mrz = await leerMrz(video)
-          if (mrz) {
+        const modoMrz = Date.now() - inicio.valor > 2500 || estadoOcr === 'listo'
+        // Primero códigos útiles (PDF417 vieja / carné). El QR cifrado se ignora.
+        if (!modoMrz || pasada % 2 === 1) {
+          const hallado = await buscarCodigo(video, pasada)
+          if (!activo || !seguir.valor) return
+          if (hallado.codigo) {
             avisoLento = false
             decir('Código leído. Guardando…')
-            const lectura = { formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) }
-            const resultado = await registrar(lectura, true)
+            const resultado = await registrar(hallado.codigo, true)
             if (
               resultado === 'ok' ||
               resultado === 'repetida' ||
@@ -670,9 +678,45 @@ export function Puerta({
             }
           }
         }
-        if (!avisoLento && Date.now() - inicio.valor > 6000) {
+
+        // Cédula nueva: solo las 3 líneas (MRZ). El QR no sirve.
+        if (Date.now() >= proximaMrz) {
+          proximaMrz = Date.now() + 400
+          if (estadoOcr === 'error') {
+            decir('No cargó el lector de texto. Usa la foto de las 3 líneas o el registro manual.', 'aviso')
+            espera = 1200
+          } else if (estadoOcr === 'cargando' || estadoOcr === 'off') {
+            decir('Preparando lector de cédula nueva…')
+            void asegurarOcr()
+            espera = 200
+          } else {
+            decir('Leyendo las 3 líneas de abajo…')
+            const mrz = await leerMrz(video)
+            if (mrz) {
+              avisoLento = false
+              decir('Texto leído. Guardando…')
+              const lectura = { formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) }
+              const resultado = await registrar(lectura, true)
+              if (
+                resultado === 'ok' ||
+                resultado === 'repetida' ||
+                resultado === 'sin_usuario' ||
+                resultado === 'omitida' ||
+                resultado === 'borrosa'
+              ) {
+                inicio.valor = Date.now()
+                const pausa =
+                  resultado === 'sin_usuario' ? 1600 : resultado === 'borrosa' ? 500 : resultado === 'omitida' ? 400 : 700
+                pausaHasta.current = Date.now() + pausa
+                espera = pausa
+                return
+              }
+            }
+          }
+        }
+        if (!avisoLento && Date.now() - inicio.valor > 5000) {
           avisoLento = true
-          decir('Cédula nueva: acerca las 3 líneas de abajo al recuadro, sin reflejo.')
+          decir('Cédula nueva: acerca las 3 líneas al recuadro. La linterna ayuda si hay poca luz.')
         }
       } catch (cause) {
         const texto = errorMessage(cause, 'No se pudo leer la cédula')
@@ -708,7 +752,7 @@ export function Puerta({
             facingMode: { ideal: facing },
             width: { ideal: 1920, min: 1280 },
             height: { ideal: 1080, min: 720 },
-            frameRate: { ideal: 30 },
+            frameRate: { ideal: 24 },
           },
         }
         try {
@@ -763,7 +807,7 @@ export function Puerta({
           })
         }
         inicio.valor = Date.now()
-        decir('Centra el código en el recuadro.')
+        decir('Vieja: código de barras. Nueva: 3 líneas de abajo. Linterna si hay poca luz.')
         programar(60)
       } catch (cause) {
         if (activo) {
