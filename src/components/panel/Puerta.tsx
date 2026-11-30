@@ -418,7 +418,7 @@ async function buscarCodigo(
 async function prepararOcr() {
   const worker = await createWorker('eng')
   await worker.setParameters({
-    tessedit_pageseg_mode: '6',
+    tessedit_pageseg_mode: '6' as never,
     tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<',
   })
   return worker
