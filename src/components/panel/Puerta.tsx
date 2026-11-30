@@ -270,27 +270,33 @@ function contraste(
   return ocrLienzo
 }
 
-/** Las 3 líneas MRZ van abajo del reverso; recorta esa franja y la agranda. */
+/**
+ * Recorta la zona del marco grande (centro de la pantalla) y la agranda
+ * para que Tesseract vea las 3 líneas con más detalle.
+ */
 function bandaMrz(
   origen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
   maximo: number,
-  franja: 'baja' | 'media' = 'baja',
+  franja: 'centro' | 'amplia' = 'centro',
+  duro = true,
 ) {
   const ancho = origen.videoWidth || origen.width || 1
   const alto = origen.videoHeight || origen.height || 1
-  const recorteX = Math.round(ancho * 0.03)
-  const recorteY = Math.round(alto * (franja === 'baja' ? 0.58 : 0.45))
-  const recorteAncho = Math.max(1, Math.round(ancho * 0.94))
-  const recorteAlto = Math.max(1, Math.round(alto * (franja === 'baja' ? 0.38 : 0.48)))
-  const escala = Math.min(2.2, Math.max(1, maximo / recorteAncho))
+  const recorteX = Math.round(ancho * 0.02)
+  const recorteY = Math.round(alto * (franja === 'centro' ? 0.28 : 0.2))
+  const recorteAncho = Math.max(1, Math.round(ancho * 0.96))
+  const recorteAlto = Math.max(1, Math.round(alto * (franja === 'centro' ? 0.44 : 0.56)))
+  const escala = Math.min(2.8, Math.max(1.4, maximo / recorteAncho))
   const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
   const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
   mrzLienzo.width = destinoAncho
   mrzLienzo.height = destinoAlto
   const ctx = mrzLienzo.getContext('2d', { willReadFrequently: true })
   if (!ctx) return mrzLienzo
+  ctx.filter = duro ? 'none' : 'contrast(1.35) brightness(1.08)'
   ctx.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
-  binarizar(ctx, destinoAncho, destinoAlto, franja === 'baja' ? -8 : 0)
+  ctx.filter = 'none'
+  if (duro) binarizar(ctx, destinoAncho, destinoAlto, -12)
   return mrzLienzo
 }
 
@@ -480,7 +486,7 @@ export function Puerta({
     setTono('busca')
     setMensaje(
       modo === 'nueva'
-        ? 'Modo cédula nueva: acerca las 3 líneas al recuadro.'
+        ? 'Modo cédula nueva: llena el marco grande con las 3 líneas.'
         : 'Modo cédula vieja: centra el código de barras.',
     )
   }, [modo, abierta])
@@ -600,9 +606,10 @@ export function Puerta({
     async function leerMrz(imagen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number }) {
       const listo = await asegurarOcr()
       if (!listo || !worker) return null
-      // Un solo pase rápido: tres Tesseract seguidos congelan la puerta.
-      const franja = pasada % 2 === 0 ? 'baja' : 'media'
-      const reconocimiento = await worker.recognize(bandaMrz(imagen, 1600, franja))
+      // Alterna contraste duro / suave para no congelar con muchos pases.
+      const duro = pasada % 2 === 0
+      const franja = pasada % 3 === 0 ? 'amplia' : 'centro'
+      const reconocimiento = await worker.recognize(bandaMrz(imagen, 2000, franja, duro))
       return extraerCedula(reconocimiento.data.text ?? '')
     }
 
@@ -613,7 +620,12 @@ export function Puerta({
       }
       const listo = await asegurarOcr()
       if (!listo || !worker) return null
-      for (const lienzo of [bandaMrz(imagen, 1800, 'baja'), bandaMrz(imagen, 1800, 'media'), contraste(imagen, 1600)]) {
+      for (const lienzo of [
+        bandaMrz(imagen, 2200, 'centro', true),
+        bandaMrz(imagen, 2200, 'centro', false),
+        bandaMrz(imagen, 2200, 'amplia', true),
+        contraste(imagen, 1800),
+      ]) {
         const reconocimiento = await worker.recognize(lienzo)
         const extraido = extraerCedula(reconocimiento.data.text ?? '')
         if (extraido) return { formato: 'MRZ', contenido: limpiarContenido('MRZ', extraido) }
@@ -956,16 +968,20 @@ export function Puerta({
             )}
           </div>
         ) : (
-          <div className="relative h-[38%] w-[min(92vw,28rem)]">
-            <span className="absolute top-0 left-0 size-8 rounded-tl-xl border-t-[3px] border-l-[3px] border-red-sinova" />
-            <span className="absolute top-0 right-0 size-8 rounded-tr-xl border-t-[3px] border-r-[3px] border-red-sinova" />
-            <span className="absolute bottom-0 left-0 size-8 rounded-bl-xl border-b-[3px] border-l-[3px] border-red-sinova" />
-            <span className="absolute right-0 bottom-0 size-8 rounded-br-xl border-r-[3px] border-b-[3px] border-red-sinova" />
-            <div className="pointer-events-none absolute inset-x-4 top-[18%] space-y-3">
-              <span className="block h-0.5 bg-red-sinova/80 motion-safe:animate-pulse" />
-              <span className="block h-0.5 bg-red-sinova/80 motion-safe:animate-pulse" />
-              <span className="block h-0.5 bg-red-sinova/80 motion-safe:animate-pulse" />
+          <div className="relative h-[min(46vh,22rem)] w-[min(96vw,36rem)]">
+            <div className="absolute inset-0 rounded-[1.25rem] border-[3px] border-red-sinova/90 shadow-[0_0_0_999px_rgba(0,0,0,0.45)]" />
+            <span className="absolute top-0 left-0 size-12 rounded-tl-2xl border-t-4 border-l-4 border-red-sinova" />
+            <span className="absolute top-0 right-0 size-12 rounded-tr-2xl border-t-4 border-r-4 border-red-sinova" />
+            <span className="absolute bottom-0 left-0 size-12 rounded-bl-2xl border-b-4 border-l-4 border-red-sinova" />
+            <span className="absolute right-0 bottom-0 size-12 rounded-br-2xl border-r-4 border-b-4 border-red-sinova" />
+            <div className="pointer-events-none absolute inset-x-6 top-[22%] space-y-5">
+              <span className="block h-1 rounded-full bg-red-sinova motion-safe:animate-pulse" />
+              <span className="block h-1 rounded-full bg-red-sinova motion-safe:animate-pulse" />
+              <span className="block h-1 rounded-full bg-red-sinova motion-safe:animate-pulse" />
             </div>
+            <p className="pointer-events-none absolute inset-x-0 -bottom-9 text-center text-sm font-semibold text-white">
+              Llena este marco con las 3 líneas
+            </p>
           </div>
         )}
       </div>
@@ -992,7 +1008,12 @@ export function Puerta({
             onClick={() => {
               setModo('nueva')
               setTono('busca')
-              setMensaje('Modo cédula nueva: acerca las 3 líneas al recuadro.')
+              setMensaje('Modo cédula nueva: llena el marco grande con las 3 líneas.')
+              if (zoomRango && zoom < Math.min(zoomRango.max, 1.6)) {
+                const valor = Math.min(zoomRango.max, 1.6)
+                setZoom(valor)
+                void aplicar({ zoom: valor })
+              }
             }}
           >
             Cédula nueva
@@ -1009,7 +1030,7 @@ export function Puerta({
           {tono === 'busca' && (
             <p className="mt-1 text-sm text-white/80">
               {modo === 'nueva'
-                ? 'Solo las 3 líneas del reverso. El QR de esa cédula no sirve. Linterna si hay poca luz.'
+                ? 'Acerca el reverso hasta que las 3 líneas se vean grandes en el marco. Linterna si hay poca luz.'
                 : 'Código de barras / carné / QR. Si es cédula nueva, cambia de modo.'}
             </p>
           )}
