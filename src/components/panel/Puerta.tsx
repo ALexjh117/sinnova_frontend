@@ -410,6 +410,7 @@ async function prepararOcr() {
 }
 
 type EstadoOcr = 'off' | 'cargando' | 'listo' | 'error'
+type ModoPuerta = 'vieja' | 'nueva'
 
 export function Puerta({
   eventoId,
@@ -449,7 +450,9 @@ export function Puerta({
   const ocupado = useRef(false)
   const pausaHasta = useRef(0)
   const [fotoPendiente, setFotoPendiente] = useState(false)
-  const [mensaje, setMensaje] = useState('Centra el código en el recuadro.')
+  const [modo, setModo] = useState<ModoPuerta>('vieja')
+  const modoRef = useRef<ModoPuerta>('vieja')
+  const [mensaje, setMensaje] = useState('Centra el código de barras en el recuadro.')
   const [tono, setTono] = useState<'busca' | 'ok' | 'aviso'>('busca')
   const [zoom, setZoom] = useState(1)
   const [zoomRango, setZoomRango] = useState<Rango | null>(null)
@@ -461,6 +464,7 @@ export function Puerta({
   entradaRef.current = onEntrada
   estadoRef.current = onEstado
   sinUsuarioRef.current = onSinUsuario
+  modoRef.current = modo
 
   useEffect(() => {
     if (!abierta) return
@@ -470,6 +474,16 @@ export function Puerta({
       document.body.style.overflow = previo
     }
   }, [abierta])
+
+  useEffect(() => {
+    if (!abierta) return
+    setTono('busca')
+    setMensaje(
+      modo === 'nueva'
+        ? 'Modo cédula nueva: acerca las 3 líneas al recuadro.'
+        : 'Modo cédula vieja: centra el código de barras.',
+    )
+  }, [modo, abierta])
 
   useEffect(() => {
     if (!abierta || !eventoId || !token) return
@@ -593,14 +607,35 @@ export function Puerta({
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
-      const hallado = await buscarCodigo(imagen, 4)
-      if (hallado.codigo) return hallado.codigo
+      if (modoRef.current === 'vieja') {
+        const hallado = await buscarCodigo(imagen, 4)
+        return hallado.codigo
+      }
       const listo = await asegurarOcr()
       if (!listo || !worker) return null
       for (const lienzo of [bandaMrz(imagen, 1800, 'baja'), bandaMrz(imagen, 1800, 'media'), contraste(imagen, 1600)]) {
         const reconocimiento = await worker.recognize(lienzo)
         const extraido = extraerCedula(reconocimiento.data.text ?? '')
         if (extraido) return { formato: 'MRZ', contenido: limpiarContenido('MRZ', extraido) }
+      }
+      return null
+    }
+
+    async function registrarResultado(lectura: CodigoLeido) {
+      const resultado = await registrar(lectura, true)
+      if (
+        resultado === 'ok' ||
+        resultado === 'repetida' ||
+        resultado === 'sin_usuario' ||
+        resultado === 'omitida' ||
+        resultado === 'borrosa'
+      ) {
+        inicio.valor = Date.now()
+        avisoLento = false
+        const pausa =
+          resultado === 'sin_usuario' ? 1600 : resultado === 'borrosa' ? 500 : resultado === 'omitida' ? 400 : 700
+        pausaHasta.current = Date.now() + pausa
+        return pausa
       }
       return null
     }
@@ -650,73 +685,55 @@ export function Puerta({
         return
       }
       ocupado.current = true
-      let espera = 50
+      let espera = 80
       try {
         pasada += 1
-        const modoMrz = Date.now() - inicio.valor > 2500 || estadoOcr === 'listo'
-        // Primero códigos útiles (PDF417 vieja / carné). El QR cifrado se ignora.
-        if (!modoMrz || pasada % 2 === 1) {
+        if (modoRef.current === 'vieja') {
           const hallado = await buscarCodigo(video, pasada)
           if (!activo || !seguir.valor) return
           if (hallado.codigo) {
-            avisoLento = false
             decir('Código leído. Guardando…')
-            const resultado = await registrar(hallado.codigo, true)
-            if (
-              resultado === 'ok' ||
-              resultado === 'repetida' ||
-              resultado === 'sin_usuario' ||
-              resultado === 'omitida' ||
-              resultado === 'borrosa'
-            ) {
-              inicio.valor = Date.now()
-              const pausa =
-                resultado === 'sin_usuario' ? 1600 : resultado === 'borrosa' ? 500 : resultado === 'omitida' ? 400 : 700
-              pausaHasta.current = Date.now() + pausa
+            const pausa = await registrarResultado(hallado.codigo)
+            if (pausa != null) {
               espera = pausa
               return
             }
+          } else if (!avisoLento && Date.now() - inicio.valor > 7000) {
+            avisoLento = true
+            decir('Centra el código de barras. Si es cédula nueva, cambia a “Cédula nueva”.')
           }
-        }
-
-        // Cédula nueva: solo las 3 líneas (MRZ). El QR no sirve.
-        if (Date.now() >= proximaMrz) {
-          proximaMrz = Date.now() + 400
-          if (estadoOcr === 'error') {
-            decir('No cargó el lector de texto. Usa la foto de las 3 líneas o el registro manual.', 'aviso')
-            espera = 1200
+        } else {
+          // Modo cédula nueva: solo MRZ. Sin ZXing, para no trabarse con el QR cifrado.
+          if (Date.now() < proximaMrz) {
+            espera = 120
+          } else if (estadoOcr === 'error') {
+            proximaMrz = Date.now() + 1500
+            decir('No cargó el lector de texto. Toma foto de las 3 líneas o escribe el número.', 'aviso')
+            espera = 1000
           } else if (estadoOcr === 'cargando' || estadoOcr === 'off') {
             decir('Preparando lector de cédula nueva…')
             void asegurarOcr()
-            espera = 200
+            espera = 250
           } else {
-            decir('Leyendo las 3 líneas de abajo…')
+            proximaMrz = Date.now() + 350
+            decir('Acerca las 3 líneas al recuadro…')
             const mrz = await leerMrz(video)
+            if (!activo || !seguir.valor) return
             if (mrz) {
-              avisoLento = false
               decir('Texto leído. Guardando…')
-              const lectura = { formato: 'MRZ', contenido: limpiarContenido('MRZ', mrz) }
-              const resultado = await registrar(lectura, true)
-              if (
-                resultado === 'ok' ||
-                resultado === 'repetida' ||
-                resultado === 'sin_usuario' ||
-                resultado === 'omitida' ||
-                resultado === 'borrosa'
-              ) {
-                inicio.valor = Date.now()
-                const pausa =
-                  resultado === 'sin_usuario' ? 1600 : resultado === 'borrosa' ? 500 : resultado === 'omitida' ? 400 : 700
-                pausaHasta.current = Date.now() + pausa
+              const pausa = await registrarResultado({
+                formato: 'MRZ',
+                contenido: limpiarContenido('MRZ', mrz),
+              })
+              if (pausa != null) {
                 espera = pausa
                 return
               }
+            } else if (!avisoLento && Date.now() - inicio.valor > 6000) {
+              avisoLento = true
+              decir('No las veo aún. Acerca más las 3 líneas o usa “Tomar foto”. Linterna si hay poca luz.')
             }
           }
-        }
-        if (!avisoLento && Date.now() - inicio.valor > 5000) {
-          avisoLento = true
-          decir('Cédula nueva: acerca las 3 líneas al recuadro. La linterna ayuda si hay poca luz.')
         }
       } catch (cause) {
         const texto = errorMessage(cause, 'No se pudo leer la cédula')
@@ -744,7 +761,7 @@ export function Puerta({
         setTieneLuz(false)
         setLuz(false)
         await cargarLector()
-        void asegurarOcr()
+        if (modoRef.current === 'nueva') void asegurarOcr()
         if (!activo) return
         const pedido = {
           audio: false,
@@ -807,7 +824,11 @@ export function Puerta({
           })
         }
         inicio.valor = Date.now()
-        decir('Vieja: código de barras. Nueva: 3 líneas de abajo. Linterna si hay poca luz.')
+        decir(
+          modoRef.current === 'nueva'
+            ? 'Modo cédula nueva: acerca las 3 líneas al recuadro.'
+            : 'Modo cédula vieja: centra el código de barras.',
+        )
         programar(60)
       } catch (cause) {
         if (activo) {
@@ -924,17 +945,59 @@ export function Puerta({
         </div>
       </header>
       <div className="relative z-10 flex flex-1 items-center justify-center px-5">
-        <div className="relative aspect-[4/3] w-[min(88vw,26rem)]">
-          <span className="absolute top-0 left-0 size-10 rounded-tl-2xl border-t-[3px] border-l-[3px] border-red-sinova" />
-          <span className="absolute top-0 right-0 size-10 rounded-tr-2xl border-t-[3px] border-r-[3px] border-red-sinova" />
-          <span className="absolute bottom-0 left-0 size-10 rounded-bl-2xl border-b-[3px] border-l-[3px] border-red-sinova" />
-          <span className="absolute right-0 bottom-0 size-10 rounded-br-2xl border-r-[3px] border-b-[3px] border-red-sinova" />
-          {tono === 'busca' && (
-            <span className="pointer-events-none absolute inset-x-8 top-1/2 h-0.5 -translate-y-1/2 bg-red-sinova motion-safe:animate-pulse" />
-          )}
-        </div>
+        {modo === 'vieja' ? (
+          <div className="relative aspect-[4/3] w-[min(88vw,26rem)]">
+            <span className="absolute top-0 left-0 size-10 rounded-tl-2xl border-t-[3px] border-l-[3px] border-red-sinova" />
+            <span className="absolute top-0 right-0 size-10 rounded-tr-2xl border-t-[3px] border-r-[3px] border-red-sinova" />
+            <span className="absolute bottom-0 left-0 size-10 rounded-bl-2xl border-b-[3px] border-l-[3px] border-red-sinova" />
+            <span className="absolute right-0 bottom-0 size-10 rounded-br-2xl border-r-[3px] border-b-[3px] border-red-sinova" />
+            {tono === 'busca' && (
+              <span className="pointer-events-none absolute inset-x-8 top-1/2 h-0.5 -translate-y-1/2 bg-red-sinova motion-safe:animate-pulse" />
+            )}
+          </div>
+        ) : (
+          <div className="relative h-[38%] w-[min(92vw,28rem)]">
+            <span className="absolute top-0 left-0 size-8 rounded-tl-xl border-t-[3px] border-l-[3px] border-red-sinova" />
+            <span className="absolute top-0 right-0 size-8 rounded-tr-xl border-t-[3px] border-r-[3px] border-red-sinova" />
+            <span className="absolute bottom-0 left-0 size-8 rounded-bl-xl border-b-[3px] border-l-[3px] border-red-sinova" />
+            <span className="absolute right-0 bottom-0 size-8 rounded-br-xl border-r-[3px] border-b-[3px] border-red-sinova" />
+            <div className="pointer-events-none absolute inset-x-4 top-[18%] space-y-3">
+              <span className="block h-0.5 bg-red-sinova/80 motion-safe:animate-pulse" />
+              <span className="block h-0.5 bg-red-sinova/80 motion-safe:animate-pulse" />
+              <span className="block h-0.5 bg-red-sinova/80 motion-safe:animate-pulse" />
+            </div>
+          </div>
+        )}
       </div>
       <footer className="relative z-10 space-y-3 px-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <div className="grid grid-cols-2 gap-2 rounded-2xl bg-black/55 p-1">
+          <button
+            type="button"
+            className={`min-h-11 rounded-xl px-3 text-sm font-bold select-none ${
+              modo === 'vieja' ? 'bg-white text-neutral-950' : 'text-white'
+            }`}
+            onClick={() => {
+              setModo('vieja')
+              setTono('busca')
+              setMensaje('Modo cédula vieja: centra el código de barras.')
+            }}
+          >
+            Cédula vieja
+          </button>
+          <button
+            type="button"
+            className={`min-h-11 rounded-xl px-3 text-sm font-bold select-none ${
+              modo === 'nueva' ? 'bg-white text-neutral-950' : 'text-white'
+            }`}
+            onClick={() => {
+              setModo('nueva')
+              setTono('busca')
+              setMensaje('Modo cédula nueva: acerca las 3 líneas al recuadro.')
+            }}
+          >
+            Cédula nueva
+          </button>
+        </div>
         <div
           role="status"
           aria-live="polite"
@@ -944,7 +1007,11 @@ export function Puerta({
         >
           <p className="text-base font-semibold">{mensaje}</p>
           {tono === 'busca' && (
-            <p className="mt-1 text-sm text-white/80">Cédula, carné, QR o código de barras. La cámara sigue activa.</p>
+            <p className="mt-1 text-sm text-white/80">
+              {modo === 'nueva'
+                ? 'Solo las 3 líneas del reverso. El QR de esa cédula no sirve. Linterna si hay poca luz.'
+                : 'Código de barras / carné / QR. Si es cédula nueva, cambia de modo.'}
+            </p>
           )}
         </div>
         {zoomRango && (
@@ -972,7 +1039,7 @@ export function Puerta({
           <PrimaryButton type="button" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
             <span className="inline-flex items-center gap-2">
               <Camera size={18} weight="fill" />
-              {fotoPendiente ? 'Leyendo…' : 'Tomar foto'}
+              {fotoPendiente ? 'Leyendo…' : modo === 'nueva' ? 'Foto 3 líneas' : 'Tomar foto'}
             </span>
           </PrimaryButton>
           <GhostButton type="button" onClick={onManual}>
