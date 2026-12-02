@@ -127,4 +127,28 @@ export type Perfil = {
   descripcion: string | null
 }
 
+export type Afiliado = {
+  id: number
+  idCformacion: number
+  tipoDocumento: string
+  numeroDocumento: string
+  nombres: string
+  apellidos: string
+  fullName: string
+  genero: string | null
+  correo: string | null
+  telefono: string | null
+  cargo: string | null
+  centroNombre: string | null
+  estado: boolean
+  centro: { id: number; nombre: string } | null
+}
+
+export type ImportacionAfiliados = {
+  creados: number
+  actualizados: number
+  omitidos: number
+  totalFilas: number
+}
+
 export const TIPOS_DOCUMENTO = ['CC', 'CE', 'PA', 'PPT'] as const

@@ -6,6 +6,7 @@ import {
   Certificate,
   GearSix,
   House,
+  IdentificationCard,
   List,
   MapPin,
   ShieldCheck,
@@ -32,6 +33,7 @@ const NAV = [
 const ADMIN = [
   { to: '/panel/regionales', label: 'Regionales', icon: MapPin },
   { to: '/panel/centros', label: 'Centros de Formación', icon: Buildings },
+  { to: '/panel/afiliados', label: 'Afiliados', icon: IdentificationCard },
   { to: '/panel/usuarios', label: 'Usuarios', icon: UsersThree },
 ] as const
 

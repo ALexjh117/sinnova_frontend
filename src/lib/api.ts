@@ -30,8 +30,9 @@ type ApiInit = RequestInit & {
 
 export async function api<T>(path: string, init: ApiInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
+  const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData
 
-  if (init.body && !headers.has('Content-Type')) {
+  if (init.body && !isFormData && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
 

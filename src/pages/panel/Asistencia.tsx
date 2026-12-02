@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
-import { CheckCircle } from '@phosphor-icons/react'
+import { CheckCircle, FileXls } from '@phosphor-icons/react'
+import Swal from 'sweetalert2'
 import { useSearchParams } from 'react-router-dom'
 import { BotonPuerta, Puerta } from '@/components/panel/Puerta'
 import {
@@ -14,6 +15,7 @@ import {
 } from '@/components/panel/ui'
 import { ApiError, api, collectPages, downloadFile, errorMessage, type LecturaCodigo } from '@/lib/api'
 import { formatFecha, formatHora } from '@/lib/fecha'
+import { descargarExcelAsistencia } from '@/lib/reporte_asistencia'
 import { useSession } from '@/lib/session'
 import { TIPOS_DOCUMENTO, type Asistencia, type Data, type Evento, type Page } from '@/types/account'
 
@@ -32,8 +34,6 @@ export default function Asistencia() {
   const [manual, setManual] = useState({
     tipoDocumento: 'CC',
     numeroDocumento: '',
-    nombres: '',
-    apellidos: '',
   })
   const [error, setError] = useState<string | null>(null)
   const [ok, setOk] = useState<string | null>(null)
@@ -51,8 +51,6 @@ export default function Asistencia() {
   const [vinculo, setVinculo] = useState({
     tipoDocumento: 'CC',
     numeroDocumento: '',
-    nombres: '',
-    apellidos: '',
   })
 
   useEffect(() => {
@@ -89,7 +87,7 @@ export default function Asistencia() {
       return
     }
 
-    api<Page<Asistencia>>(`/api/v1/eventos/${eventoId}/asistencias?page=${page}&perPage=20`, { token })
+    api<Page<Asistencia>>(`/api/v1/eventos/${eventoId}/asistencias?page=${page}&perPage=10`, { token })
       .then((body) => {
         setLista(body.data)
         setTotal(body.metadata.total)
@@ -111,6 +109,7 @@ export default function Asistencia() {
         body: JSON.stringify(body),
       })
       setUltima(response.data)
+      setTotal((value) => value + 1)
       setPage(1)
       setAviso(response.data.persona?.fullName ?? 'La entrada quedó guardada')
       const codigo = response.data.constancia?.codigoVerificacion
@@ -201,9 +200,10 @@ export default function Asistencia() {
         }),
       })
       setUltima(response.data)
+      setTotal((value) => value + 1)
       setPage(1)
       setCodigoLibre(null)
-      setVinculo({ tipoDocumento: 'CC', numeroDocumento: '', nombres: '', apellidos: '' })
+      setVinculo({ tipoDocumento: 'CC', numeroDocumento: '' })
       setAviso(response.data.persona?.fullName ?? 'La entrada quedó guardada')
       const codigo = response.data.constancia?.codigoVerificacion
       setOk(
@@ -226,10 +226,24 @@ export default function Asistencia() {
     try {
       const filas = await collectPages<Asistencia>(`/api/v1/eventos/${eventoId}/asistencias`, token)
       const evento = eventos.find((item) => String(item.id) === eventoId)
-      const nombre = (evento?.nombre ?? `evento-${eventoId}`).replace(/[^\w.-]+/g, '-')
-      descargarCsv(filas, `asistencia-${nombre}.csv`)
+      await descargarExcelAsistencia(filas, evento)
+      await Swal.fire({
+        icon: 'success',
+        title: 'Excel descargado',
+        text: `Reporte de ${filas.length} registrado${filas.length === 1 ? '' : 's'} listo. Ábrelo con Excel.`,
+        confirmButtonText: 'Listo',
+        confirmButtonColor: '#b91c1c',
+      })
     } catch (cause) {
-      setError(errorMessage(cause, 'No se pudo descargar el reporte'))
+      const mensaje = errorMessage(cause, 'No se pudo descargar el Excel')
+      setError(mensaje)
+      await Swal.fire({
+        icon: 'error',
+        title: 'No se pudo descargar',
+        text: mensaje,
+        confirmButtonText: 'Cerrar',
+        confirmButtonColor: '#b91c1c',
+      })
     } finally {
       setExporting(false)
     }
@@ -272,6 +286,8 @@ export default function Asistencia() {
         }}
         onEntrada={(asistencia) => {
           setUltima(asistencia)
+          setTotal((value) => value + 1)
+          setPage(1)
           setAviso(asistencia.persona?.fullName ?? 'La entrada quedó guardada')
           const codigo = asistencia.constancia?.codigoVerificacion
           setError(null)
@@ -286,13 +302,21 @@ export default function Asistencia() {
         }}
       />
     <div className={puertaAbierta ? 'hidden' : 'space-y-4'}>
-      <header className="flex items-end justify-between gap-3">
+      <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h2 className="text-2xl font-extrabold tracking-tight text-neutral-950">Asistencia</h2>
           <p className="text-sm font-medium text-neutral-600">
-            {eventoId ? `${total} registrados` : 'Elige el evento en curso'}
+            {eventoId ? 'Registros del evento en curso' : 'Elige el evento en curso'}
           </p>
         </div>
+        {eventoId && (
+          <span className="inline-flex items-center gap-2 rounded-full bg-red-sinova px-4 py-2 text-sm font-extrabold text-white shadow-[0_8px_20px_rgba(185,28,28,0.25)]">
+            <span className="grid size-7 place-items-center rounded-full bg-white/20 text-base tabular-nums">
+              {total}
+            </span>
+            registrado{total === 1 ? '' : 's'}
+          </span>
+        )}
       </header>
 
       <Notice error={error} ok={ok} />
@@ -329,18 +353,19 @@ export default function Asistencia() {
         />
       )}
 
-      <div className="flex gap-2">
-        <GhostButton type="button" className="flex-1 sm:flex-none" disabled={!eventoId} onClick={() => setManualOpen((value) => !value)}>
+      <div className="flex flex-wrap items-center gap-2">
+        <GhostButton type="button" disabled={!eventoId} onClick={() => setManualOpen((value) => !value)}>
           {manualOpen ? 'Cerrar manual' : 'Registro manual'}
         </GhostButton>
-        <GhostButton
+        <PrimaryButton
           type="button"
-          className="flex-1 sm:flex-none"
+          className="gap-2"
           disabled={!eventoId || exporting}
           onClick={() => void exportar()}
         >
-          {exporting ? 'Exportando…' : 'Reporte'}
-        </GhostButton>
+          <FileXls size={18} weight="bold" />
+          {exporting ? 'Generando Excel…' : 'Descargar Excel'}
+        </PrimaryButton>
       </div>
 
       <form onSubmit={porCodigo}>
@@ -361,9 +386,9 @@ export default function Asistencia() {
       {codigoLibre && (
         <form className="grid gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 sm:grid-cols-2" onSubmit={(event) => void asociar(event)}>
           <div className="sm:col-span-2">
-            <p className="text-sm font-extrabold text-amber-950">Código leído sin usuario asociado</p>
+            <p className="text-sm font-extrabold text-amber-950">Código leído sin cédula clara</p>
             <p className="mt-1 text-sm font-medium text-amber-900">
-              Formato {codigoLibre.formato}. Asocia este identificador a la persona. La próxima lectura del mismo código la reconocerá.
+              Formato {codigoLibre.formato}. Escribe la cédula del afiliado para asociar este código y registrar la asistencia.
             </p>
             <p className="mt-2 break-all rounded-xl bg-white px-3 py-2 font-mono text-sm text-neutral-800">{codigoLibre.visible}</p>
           </div>
@@ -377,18 +402,13 @@ export default function Asistencia() {
               ))}
             </SelectInput>
           </Field>
-          <Field label="Número">
+          <Field label="Número de cédula">
             <TextInput
               required
+              inputMode="numeric"
               value={vinculo.numeroDocumento}
               onChange={(event) => setVinculo({ ...vinculo, numeroDocumento: event.target.value })}
             />
-          </Field>
-          <Field label="Nombres">
-            <TextInput value={vinculo.nombres} onChange={(event) => setVinculo({ ...vinculo, nombres: event.target.value })} />
-          </Field>
-          <Field label="Apellidos">
-            <TextInput value={vinculo.apellidos} onChange={(event) => setVinculo({ ...vinculo, apellidos: event.target.value })} />
           </Field>
           <div className="flex gap-2 sm:col-span-2">
             <PrimaryButton type="submit" disabled={busy || !eventoId}>
@@ -413,7 +433,7 @@ export default function Asistencia() {
               ))}
             </SelectInput>
           </Field>
-          <Field label="Número">
+          <Field label="Número de cédula">
             <TextInput
               required
               inputMode="numeric"
@@ -421,14 +441,11 @@ export default function Asistencia() {
               onChange={(event) => setManual({ ...manual, numeroDocumento: event.target.value })}
             />
           </Field>
-          <Field label="Nombres">
-            <TextInput required value={manual.nombres} onChange={(event) => setManual({ ...manual, nombres: event.target.value })} />
-          </Field>
-          <Field label="Apellidos">
-            <TextInput required value={manual.apellidos} onChange={(event) => setManual({ ...manual, apellidos: event.target.value })} />
-          </Field>
+          <p className="sm:col-span-2 text-sm font-medium text-neutral-600">
+            Solo se registra si esa cédula está en la lista de afiliados del centro.
+          </p>
           <PrimaryButton type="submit" className="sm:col-span-2" disabled={busy || !eventoId}>
-            Registrar
+            Registrar asistencia
           </PrimaryButton>
         </form>
       )}
@@ -449,6 +466,14 @@ export default function Asistencia() {
       )}
 
       <section className="overflow-hidden rounded-2xl bg-white shadow-[0_8px_24px_rgba(15,23,42,0.04)]">
+        {eventoId && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-100 px-4 py-3">
+            <p className="text-sm font-bold text-neutral-800">Últimos registros</p>
+            <span className="inline-flex items-center rounded-full bg-neutral-100 px-3 py-1 text-xs font-extrabold uppercase tracking-wide text-neutral-700">
+              Total {total}
+            </span>
+          </div>
+        )}
         {!eventoId ? (
           <p className="px-4 py-10 text-center text-sm font-medium text-neutral-600">Elige un evento para ver quién ha entrado.</p>
         ) : lista.length === 0 ? (
@@ -464,14 +489,19 @@ export default function Asistencia() {
                       {item.persona?.tipoDocumento} {item.persona?.numeroDocumento} · {horaEntrada(item.fechaHoraEntrada)}
                     </p>
                   </div>
-                  {item.constancia?.estado === 'emitido' && (
-                    <GhostButton
-                      type="button"
-                      onClick={() => descargarPdf(item.constancia!.codigoVerificacion, item.constancia!.folio)}
-                    >
-                      PDF
-                    </GhostButton>
-                  )}
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800">
+                      {item.metodo === 'codigo_barras' ? 'Escáner' : 'Manual'}
+                    </span>
+                    {item.constancia?.estado === 'emitido' && (
+                      <GhostButton
+                        type="button"
+                        onClick={() => descargarPdf(item.constancia!.codigoVerificacion, item.constancia!.folio)}
+                      >
+                        PDF
+                      </GhostButton>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>
@@ -483,7 +513,11 @@ export default function Asistencia() {
                     <Td>
                       {item.persona?.tipoDocumento} {item.persona?.numeroDocumento}
                     </Td>
-                    <Td>{item.metodo === 'codigo_barras' ? 'Código de barras' : 'Manual'}</Td>
+                    <Td>
+                      <span className="inline-flex rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800">
+                        {item.metodo === 'codigo_barras' ? 'Escáner' : 'Manual'}
+                      </span>
+                    </Td>
                     <Td>{horaEntrada(item.fechaHoraEntrada)}</Td>
                     <Td>
                       {item.constancia
@@ -508,15 +542,20 @@ export default function Asistencia() {
             </div>
           </>
         )}
-        {eventoId && lastPage > 1 && (
-          <footer className="flex items-center justify-end gap-2 border-t border-neutral-100 px-4 py-3">
-            <GhostButton type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
-              Anterior
-            </GhostButton>
-            <span className="grid size-8 place-items-center rounded-lg bg-red-sinova text-sm font-bold text-white">{page}</span>
-            <GhostButton type="button" disabled={page >= lastPage} onClick={() => setPage((value) => value + 1)}>
-              Siguiente
-            </GhostButton>
+        {eventoId && total > 0 && (
+          <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-100 px-4 py-3">
+            <p className="text-sm font-medium text-neutral-600">
+              Página {page} de {lastPage}
+            </p>
+            <div className="flex items-center gap-2">
+              <GhostButton type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>
+                Anterior
+              </GhostButton>
+              <span className="grid size-8 place-items-center rounded-lg bg-red-sinova text-sm font-bold text-white">{page}</span>
+              <GhostButton type="button" disabled={page >= lastPage} onClick={() => setPage((value) => value + 1)}>
+                Siguiente
+              </GhostButton>
+            </div>
           </footer>
         )}
       </section>
@@ -531,35 +570,4 @@ function sinPuntoDeLector(valor: string) {
 
 function horaEntrada(valor: string) {
   return new Date(valor).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' })
-}
-
-function descargarCsv(filas: Asistencia[], filename: string) {
-  const encabezado = ['Persona', 'Tipo', 'Documento', 'Método', 'Entrada', 'Código', 'Constancia']
-  const lineas = filas.map((item) =>
-    [
-      item.persona?.fullName ?? '',
-      item.persona?.tipoDocumento ?? '',
-      item.persona?.numeroDocumento ?? '',
-      item.metodo === 'codigo_barras' ? 'Código de barras' : 'Manual',
-      new Date(item.fechaHoraEntrada).toLocaleString('es-CO'),
-      item.constancia?.codigoVerificacion ?? '',
-      item.constancia ? (item.constancia.estado === 'emitido' ? 'Vigente' : 'Anulada') : 'Pendiente',
-    ]
-      .map(celda)
-      .join(','),
-  )
-  const blob = new Blob([`\uFEFF${[encabezado.join(','), ...lineas].join('\n')}`], {
-    type: 'text/csv;charset=utf-8',
-  })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.click()
-  URL.revokeObjectURL(url)
-}
-
-function celda(value: string) {
-  if (/[",\n]/.test(value)) return `"${value.replaceAll('"', '""')}"`
-  return value
 }

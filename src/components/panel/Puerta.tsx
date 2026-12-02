@@ -566,9 +566,15 @@ export function Puerta({
             visible,
           }
           sinUsuarioRef.current(leida)
-          decir('Código leído. Falta asociar a una persona.', 'aviso')
+          decir('Código leído. Escribe la cédula del afiliado.', 'aviso')
           pausaHasta.current = Date.now() + 1800
           return 'sin_usuario' as const
+        }
+        if (cause instanceof ApiError && cause.code === 'E_NO_AFILIADO') {
+          omitidas.add(firma)
+          decir('No está en afiliados. No se registra.', 'aviso')
+          pausaHasta.current = Date.now() + 1800
+          return 'no_afiliado' as const
         }
         if (/ya ingresó/i.test(errorMessage(cause, ''))) {
           enviadas.add(firma)

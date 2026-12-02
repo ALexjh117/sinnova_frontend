@@ -4,6 +4,7 @@ import { SessionProvider } from '@/lib/session'
 import ConstanciaPublica from '@/pages/ConstanciaPublica'
 import Home from '@/pages/Home'
 import Login from '@/pages/Login'
+import Afiliados from '@/pages/panel/Afiliados'
 import Asistencia from '@/pages/panel/Asistencia'
 import Centros from '@/pages/panel/Centros'
 import Constancias from '@/pages/panel/Constancias'
@@ -33,6 +34,7 @@ export default function App() {
             <Route path="constancias" element={<Constancias />} />
             <Route path="regionales" element={<Regionales />} />
             <Route path="centros" element={<Centros />} />
+            <Route path="afiliados" element={<Afiliados />} />
             <Route path="usuarios" element={<Usuarios />} />
             <Route path="perfil" element={<Perfil />} />
           </Route>
