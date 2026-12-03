@@ -381,6 +381,39 @@ function cuadro(
   return lienzo
 }
 
+/** Recorte centrado en el PDF417 (mitad inferior del marco), no toda la cédula. */
+function cuadroPdf417(
+  origen: CanvasImageSource & {
+    videoWidth?: number
+    naturalWidth?: number
+    width?: number
+    videoHeight?: number
+    naturalHeight?: number
+    height?: number
+  },
+  maximo: number,
+  zona: 'codigo' | 'amplia' | 'completo' = 'codigo',
+  duro = false,
+) {
+  const ancho = origen.videoWidth || origen.naturalWidth || origen.width || 1
+  const alto = origen.videoHeight || origen.naturalHeight || origen.height || 1
+  const recorteX = Math.round(ancho * (zona === 'completo' ? 0 : zona === 'amplia' ? 0.04 : 0.06))
+  const recorteY = Math.round(alto * (zona === 'completo' ? 0 : zona === 'amplia' ? 0.28 : 0.38))
+  const recorteAncho = Math.max(1, Math.round(ancho * (zona === 'completo' ? 1 : zona === 'amplia' ? 0.92 : 0.88)))
+  const recorteAlto = Math.max(1, Math.round(alto * (zona === 'completo' ? 1 : zona === 'amplia' ? 0.58 : 0.48)))
+  const escala = Math.min(1.6, Math.max(1, maximo / recorteAncho))
+  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
+  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
+  if (lienzo.width !== destinoAncho) lienzo.width = destinoAncho
+  if (lienzo.height !== destinoAlto) lienzo.height = destinoAlto
+  if (!contexto) return lienzo
+  contexto.filter = duro ? 'none' : 'contrast(1.25) brightness(1.05)'
+  contexto.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
+  contexto.filter = 'none'
+  if (duro) binarizar(contexto, destinoAncho, destinoAlto, -6)
+  return lienzo
+}
+
 function puntaje(formato: string, texto: string) {
   if (texto.includes('PubDSK_')) return 100
   const upper = texto.toUpperCase()
@@ -441,27 +474,38 @@ async function buscarCodigo(
   },
   pasada: number,
 ) {
-  const rapido = await leerCodigo(cuadro(origen, 1400), FORMATOS_RAPIDOS, false)
+  // Vieja: prioriza PDF417 en el recorte del código (rápido). Sin OCR aquí.
+  const rapido = await leerCodigo(cuadroPdf417(origen, 1500, 'codigo', false), ['PDF417'], false)
   if (rapido.codigo) return rapido
 
-  if (pasada % 4 !== 0) {
-    return { codigo: null, vioBasura: rapido.vioBasura }
+  if (pasada % 2 === 0) {
+    const contrasteCodigo = await leerCodigo(cuadroPdf417(origen, 1700, 'codigo', true), ['PDF417'], true)
+    if (contrasteCodigo.codigo) return contrasteCodigo
   }
 
-  const amplio = await leerCodigo(cuadro(origen, 1600), FORMATOS, true)
-  return {
-    codigo: amplio.codigo,
-    vioBasura: rapido.vioBasura || amplio.vioBasura,
+  if (pasada % 3 === 0) {
+    const amplia = await leerCodigo(cuadroPdf417(origen, 1600, 'amplia', false), FORMATOS_RAPIDOS, true)
+    if (amplia.codigo) return amplia
   }
+
+  if (pasada % 5 === 0) {
+    const completo = await leerCodigo(cuadro(origen, 1400), FORMATOS_RAPIDOS, true)
+    return completo
+  }
+
+  return { codigo: null, vioBasura: rapido.vioBasura }
 }
 
 async function prepararOcr() {
-  const worker = await createWorker('eng')
+  return createWorker('eng')
+}
+
+async function configurarOcr(worker: Worker, modo: 'mrz' | 'serial') {
   await worker.setParameters({
-    tessedit_pageseg_mode: '6' as never,
-    tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<-',
+    tessedit_pageseg_mode: (modo === 'serial' ? '7' : '6') as never,
+    tessedit_char_whitelist:
+      modo === 'serial' ? 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<-',
   })
-  return worker
 }
 
 type EstadoOcr = 'off' | 'cargando' | 'listo' | 'error'
@@ -553,7 +597,6 @@ export function Puerta({
     const enviadas = new Set<string>()
     const omitidas = new Set<string>()
     let proximaMrz = 0
-    let proximaSerial = 0
     let pasada = 0
     const inicio = { valor: Date.now() }
     const seguir = { valor: true }
@@ -670,6 +713,7 @@ export function Puerta({
         anotar('OCR: sin worker')
         return null
       }
+      await configurarOcr(worker, 'mrz')
       const duro = pasada % 2 === 0
       const franja = pasada % 3 === 0 ? 'amplia' : 'centro'
       const reconocimiento = await worker.recognize(bandaMrz(imagen, 2000, franja, duro))
@@ -687,32 +731,25 @@ export function Puerta({
     async function leerSerialReverso(
       imagen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
     ) {
-      const listo = await asegurarOcr('Preparando lectura de la línea bajo el código…')
+      const listo = await asegurarOcr('Preparando lectura de la línea…')
       if (!listo || !worker) {
         anotar('OCR serial: sin worker')
         return null
       }
-      for (const lienzo of [
-        bandaSerial(imagen, 2400, 'baja', true),
-        bandaSerial(imagen, 2400, 'media', true),
-        bandaSerial(imagen, 2400, 'ancha', false),
-        bandaSerial(imagen, 2400, 'baja', false),
-        contraste(imagen, 1800),
-      ]) {
+      await configurarOcr(worker, 'serial')
+      // Solo 2 intentos rápidos: franja baja + media. Evita el bloqueo de 5 OCR en móvil.
+      for (const lienzo of [bandaSerial(imagen, 1600, 'baja', true), bandaSerial(imagen, 1600, 'media', false)]) {
         const reconocimiento = await worker.recognize(lienzo)
         const crudo = reconocimiento.data.text ?? ''
-        const extraido = extraerSerialReverso(crudo) ?? extraerCedula(crudo)
+        const extraido = extraerSerialReverso(crudo)
         const diag = diagnosticarOcr(crudo)
         anotar(
           extraido
             ? `OK serial ${extraido.slice(0, 80)}`
-            : `fail serial len=${diag.len} serial=${diag.serial} | ${diag.chars || '(vacío)'}`,
+            : `fail serial | ${diag.chars || '(vacío)'}`,
         )
-        if (extraido && (pareceSerialReverso(extraido) || numeroDesdeLectura(extraido))) {
-          const contenido = pareceSerialReverso(extraido)
-            ? extraido
-            : (extraerSerialReverso(extraido) ?? extraido)
-          return { formato: 'SERIAL_REVERSO', contenido: limpiarContenido('DESCONOCIDO', contenido) }
+        if (extraido) {
+          return { formato: 'SERIAL_REVERSO', contenido: limpiarContenido('DESCONOCIDO', extraido) }
         }
       }
       return null
@@ -720,11 +757,14 @@ export function Puerta({
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
       if (modoRef.current === 'vieja') {
-        const hallado = await buscarCodigo(imagen, 4)
-        if (hallado.codigo) return hallado.codigo
-        decir('Código borroso. Leyendo la línea de abajo…')
+        decir('Buscando PDF417…')
+        for (const pasada of [1, 2, 3, 4]) {
+          const hallado = await buscarCodigo(imagen, pasada)
+          if (hallado.codigo) return hallado.codigo
+        }
+        decir('Sin PDF417. Probando línea de abajo…')
         const serial = await leerSerialReverso(imagen)
-        if (!serial) decir('No leí la línea. Acerca el texto bajo el código, sin reflejo.', 'aviso')
+        if (!serial) decir('No se leyó. Acerca el código, sin reflejo, o escribe el número.', 'aviso')
         return serial
       }
       const listo = await asegurarOcr()
@@ -732,6 +772,7 @@ export function Puerta({
         anotar('OCR foto: sin worker')
         return null
       }
+      await configurarOcr(worker, 'mrz')
       for (const lienzo of [
         bandaMrz(imagen, 2200, 'centro', true),
         bandaMrz(imagen, 2200, 'centro', false),
@@ -830,6 +871,7 @@ export function Puerta({
       try {
         pasada += 1
         if (modoRef.current === 'vieja') {
+          // En vivo solo PDF417 (rápido). OCR de la línea solo con “Tomar foto”.
           const hallado = await buscarCodigo(video, pasada)
           if (!activo || !seguir.valor) return
           if (hallado.codigo) {
@@ -839,33 +881,11 @@ export function Puerta({
               espera = pausa
               return
             }
-          } else if (Date.now() - inicio.valor > 3500 && Date.now() >= proximaSerial) {
-            proximaSerial = Date.now() + 2800
-            decir('Sin PDF417. Leyendo la línea bajo el código…')
-            const listo = await asegurarOcr('Preparando lectura de la línea bajo el código…')
-            if (!activo || !seguir.valor) return
-            if (!listo) {
-              decir('No cargó el lector de texto. Usa “Tomar foto” o escribe el número.', 'aviso')
-              espera = 1200
-            } else {
-              const serial = await leerSerialReverso(video)
-              if (!activo || !seguir.valor) return
-              if (serial) {
-                decir('Línea leída. Guardando…')
-                const pausa = await registrarResultado(serial)
-                if (pausa != null) {
-                  espera = pausa
-                  return
-                }
-              } else {
-                decir('No leí la línea. Acerca el texto bajo el código o toma foto.', 'aviso')
-                espera = 900
-              }
-            }
-          } else if (!avisoLento && Date.now() - inicio.valor > 7000) {
+          } else if (!avisoLento && Date.now() - inicio.valor > 5000) {
             avisoLento = true
-            decir('Centra el código o la línea de abajo. Si es cédula nueva, cambia a “Nueva”.')
+            decir('Centra el PDF417 en el marco. Si no pilla, toca Foto.')
           }
+          espera = 70
         } else {
           // Modo cédula nueva: solo MRZ. Sin ZXing, para no trabarse con el QR cifrado.
           if (Date.now() < proximaMrz) {
@@ -994,7 +1014,6 @@ export function Puerta({
             : 'Modo cédula vieja: centra el código o la línea de abajo.',
         )
         if (modoRef.current === 'nueva') void asegurarOcr()
-        else void asegurarOcr('Preparando respaldo de lectura…')
         programar(60)
       } catch (cause) {
         if (activo) {
@@ -1133,7 +1152,12 @@ export function Puerta({
               setModo('vieja')
               setTono('busca')
               setLogOcr('')
-              setMensaje('Cédula vieja: centra el código de barras.')
+              setMensaje('Cédula vieja: llena el marco con el PDF417.')
+              if (zoomRango && zoom < Math.min(zoomRango.max, 1.8)) {
+                const valor = Math.min(zoomRango.max, 1.8)
+                setZoom(valor)
+                void aplicar({ zoom: valor })
+              }
             }}
           >
             Vieja
@@ -1169,7 +1193,7 @@ export function Puerta({
             <p className="mt-1 text-sm text-white/75">
               {modo === 'nueva'
                 ? 'Pon las 3 líneas dentro del marco. Si no pilla, usa Foto.'
-                : 'Código de barras o carné. Para cédula nueva, toca Nueva.'}
+                : 'Llena el marco con el código PDF417. Si no pilla, toca Foto.'}
             </p>
           )}
         </div>
