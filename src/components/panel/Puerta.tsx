@@ -255,8 +255,6 @@ function convieneIgnorar(codigo: CodigoLeido) {
 const ocrLienzo = document.createElement('canvas')
 const mrzLienzo = document.createElement('canvas')
 
-const FORMATOS_RAPIDOS = ['PDF417', 'QRCode', 'Code128']
-
 function binarizar(
   ctx: CanvasRenderingContext2D,
   ancho: number,
@@ -424,10 +422,13 @@ function puntaje(formato: string, texto: string) {
   return 50
 }
 
+const FORMATOS_PDF417 = ['PDF417', 'CompactPDF417']
+
 async function leerCodigo(
   canvas: HTMLCanvasElement,
   formats: string[],
   intensivo = false,
+  extras: Record<string, unknown> = {},
 ): Promise<{ codigo: CodigoLeido | null; vioBasura: boolean }> {
   await cargarLector()
   if (!lector || !contexto) return { codigo: null, vioBasura: false }
@@ -436,10 +437,13 @@ async function leerCodigo(
     formats,
     tryHarder: true,
     tryRotate: intensivo,
-    tryInvert: intensivo,
+    tryInvert: true,
     tryDenoise: intensivo,
+    tryDownscale: true,
     textMode: 'Hex',
-    maxNumberOfSymbols: 3,
+    characterSet: 'BINARY',
+    maxNumberOfSymbols: 2,
+    ...extras,
   })
   let mejor: CodigoLeido | null = null
   let mejorPuntaje = 0
@@ -474,26 +478,76 @@ async function buscarCodigo(
   },
   pasada: number,
 ) {
-  // Vieja: prioriza PDF417 en el recorte del código (rápido). Sin OCR aquí.
-  const rapido = await leerCodigo(cuadroPdf417(origen, 1500, 'codigo', false), ['PDF417'], false)
+  // En vivo: PDF417 con recorte amplio (el estrecho cortaba quiet-zones).
+  const rapido = await leerCodigo(cuadroPdf417(origen, 1600, 'amplia', false), FORMATOS_PDF417, false)
   if (rapido.codigo) return rapido
 
   if (pasada % 2 === 0) {
-    const contrasteCodigo = await leerCodigo(cuadroPdf417(origen, 1700, 'codigo', true), ['PDF417'], true)
-    if (contrasteCodigo.codigo) return contrasteCodigo
+    const completo = await leerCodigo(cuadro(origen, 1500), FORMATOS_PDF417, true)
+    if (completo.codigo) return completo
   }
 
   if (pasada % 3 === 0) {
-    const amplia = await leerCodigo(cuadroPdf417(origen, 1600, 'amplia', false), FORMATOS_RAPIDOS, true)
-    if (amplia.codigo) return amplia
+    const duro = await leerCodigo(cuadroPdf417(origen, 1700, 'codigo', true), FORMATOS_PDF417, true, {
+      binarizer: 'GlobalHistogram',
+    })
+    if (duro.codigo) return duro
   }
 
   if (pasada % 5 === 0) {
-    const completo = await leerCodigo(cuadro(origen, 1400), FORMATOS, true)
-    return completo
+    return leerCodigo(cuadro(origen, 1400), FORMATOS, true)
   }
 
   return { codigo: null, vioBasura: rapido.vioBasura }
+}
+
+/** Escaneo fuerte para foto/captura: varias zonas y binarizadores. */
+async function buscarPdf417Foto(
+  origen: CanvasImageSource & {
+    videoWidth?: number
+    naturalWidth?: number
+    width?: number
+    videoHeight?: number
+    naturalHeight?: number
+    height?: number
+  },
+  anotar: (texto: string) => void,
+) {
+  const intentos: Array<{
+    nombre: string
+    canvas: HTMLCanvasElement
+    extras?: Record<string, unknown>
+  }> = [
+    { nombre: 'amplia', canvas: cuadroPdf417(origen, 2000, 'amplia', false) },
+    { nombre: 'completo', canvas: cuadro(origen, 1800) },
+    { nombre: 'codigo', canvas: cuadroPdf417(origen, 2000, 'codigo', false) },
+    {
+      nombre: 'amplia-hist',
+      canvas: cuadroPdf417(origen, 2000, 'amplia', false),
+      extras: { binarizer: 'GlobalHistogram' },
+    },
+    {
+      nombre: 'completo-bin',
+      canvas: cuadroPdf417(origen, 1900, 'amplia', true),
+      extras: { binarizer: 'LocalAverage' },
+    },
+    {
+      nombre: 'codigo-fijo',
+      canvas: cuadroPdf417(origen, 2000, 'codigo', true),
+      extras: { binarizer: 'FixedThreshold' },
+    },
+  ]
+
+  for (const intento of intentos) {
+    const hallado = await leerCodigo(intento.canvas, FORMATOS_PDF417, true, intento.extras)
+    anotar(
+      hallado.codigo
+        ? `OK PDF417 ${intento.nombre} ${hallado.codigo.contenido.replace(/\0/g, ' ').trim().slice(0, 40)}`
+        : `fail PDF417 ${intento.nombre}${hallado.vioBasura ? ' (basura)' : ''}`,
+    )
+    if (hallado.codigo) return hallado.codigo
+  }
+  return null
 }
 
 async function prepararOcr() {
@@ -757,14 +811,12 @@ export function Puerta({
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
       if (modoRef.current === 'vieja') {
-        decir('Buscando PDF417…')
-        for (const pasada of [1, 2, 3, 4]) {
-          const hallado = await buscarCodigo(imagen, pasada)
-          if (hallado.codigo) return hallado.codigo
-        }
+        decir('Escaneando foto del PDF417…')
+        const pdf = await buscarPdf417Foto(imagen, anotar)
+        if (pdf) return pdf
         decir('Sin PDF417. Probando línea de abajo…')
         const serial = await leerSerialReverso(imagen)
-        if (!serial) decir('No se leyó. Acerca el código, sin reflejo, o escribe el número.', 'aviso')
+        if (!serial) decir('No se leyó en la foto. Más luz, sin reflejo, o escribe el número.', 'aviso')
         return serial
       }
       const listo = await asegurarOcr()
@@ -881,9 +933,9 @@ export function Puerta({
               espera = pausa
               return
             }
-          } else if (!avisoLento && Date.now() - inicio.valor > 5000) {
+          } else if (!avisoLento && Date.now() - inicio.valor > 4000) {
             avisoLento = true
-            decir('Centra el PDF417 en el marco. Si no pilla, toca Foto.')
+            decir('En vivo cuesta. Toca “Capturar y escanear” con el código bien puesto.')
           }
           espera = 70
         } else {
@@ -1042,7 +1094,37 @@ export function Puerta({
     await track.applyConstraints({ advanced: [ajustes] } as unknown as MediaTrackConstraints).catch(() => undefined)
   }
 
+  async function escanearImagen(imagen: CanvasImageSource & { width: number; height: number }) {
+    setFotoPendiente(true)
+    try {
+      await procesarRef.current(imagen)
+    } finally {
+      setFotoPendiente(false)
+    }
+  }
+
+  /** Captura el frame actual de la cámara (mejor en iPhone que ImageCapture). */
+  function capturarFrameVideo() {
+    const video = videoRef.current
+    if (!video || !video.videoWidth) return null
+    const snap = document.createElement('canvas')
+    snap.width = video.videoWidth
+    snap.height = video.videoHeight
+    const ctx = snap.getContext('2d')
+    if (!ctx) return null
+    ctx.drawImage(video, 0, 0)
+    return snap
+  }
+
   async function tomarFoto() {
+    // 1) Frame del video ya enfocado en el marco
+    const frame = capturarFrameVideo()
+    if (frame) {
+      await escanearImagen(frame)
+      return
+    }
+
+    // 2) ImageCapture si existe
     const track = streamRef.current?.getVideoTracks()[0]
     const Captura = (window as Window & {
       ImageCapture?: new (pista: MediaStreamTrack) => { takePhoto: () => Promise<Blob> }
@@ -1057,13 +1139,15 @@ export function Puerta({
         } finally {
           bitmap.close()
         }
+        return
       } catch {
-        archivoRef.current?.click()
+        // sigue al file picker
       } finally {
         setFotoPendiente(false)
       }
-      return
     }
+
+    // 3) Galería / cámara nativa
     archivoRef.current?.click()
   }
 
@@ -1193,7 +1277,7 @@ export function Puerta({
             <p className="mt-1 text-sm text-white/75">
               {modo === 'nueva'
                 ? 'Pon las 3 líneas dentro del marco. Si no pilla, usa Foto.'
-                : 'Llena el marco con el código PDF417. Si no pilla, toca Foto.'}
+                : 'Pon el PDF417 en el marco y toca Capturar. En vivo suele fallar con cédulas gastadas.'}
             </p>
           )}
         </div>
@@ -1223,13 +1307,29 @@ export function Puerta({
             />
           </label>
         )}
+        <PrimaryButton
+          type="button"
+          className="w-full"
+          disabled={fotoPendiente}
+          onClick={() => void tomarFoto()}
+        >
+          <span className="inline-flex items-center gap-2">
+            <Camera size={18} weight="fill" />
+            {fotoPendiente
+              ? 'Escaneando…'
+              : modo === 'nueva'
+                ? 'Capturar y escanear (3 líneas)'
+                : 'Capturar y escanear PDF417'}
+          </span>
+        </PrimaryButton>
         <div className="grid grid-cols-2 gap-2">
-          <PrimaryButton type="button" disabled={fotoPendiente} onClick={() => void tomarFoto()}>
-            <span className="inline-flex items-center gap-2">
-              <Camera size={18} weight="fill" />
-              {fotoPendiente ? 'Leyendo…' : modo === 'nueva' ? 'Foto 3 líneas' : 'Tomar foto'}
-            </span>
-          </PrimaryButton>
+          <GhostButton
+            type="button"
+            disabled={fotoPendiente}
+            onClick={() => archivoRef.current?.click()}
+          >
+            Subir foto
+          </GhostButton>
           <GhostButton type="button" onClick={onManual}>
             Escribir número
           </GhostButton>
