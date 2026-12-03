@@ -11,7 +11,7 @@ import { Navbar } from '@/components/layout/Navbar'
 import { Footer } from '@/components/layout/Footer'
 import fondo from '@/assets/landing/equipo-fondo.jpg'
 import alex from '@/assets/team/alex-chaguendo.jpg'
-import owner from '@/assets/team/product-owner.jpg'
+import henry from '@/assets/team/henry-eduardo-bastidas.png'
 
 const stacks = [
   { label: 'React', className: 'bg-[#61DAFB]/20 text-[#0B7EA4]', mark: '⚛' },
@@ -139,14 +139,14 @@ export default function Team() {
               <MemberCard
                 photo={
                   <img
-                    src={owner}
-                    alt="Product Owner"
-                    className="h-full w-full object-cover object-[center_70%]"
+                    src={henry}
+                    alt="Henry Eduardo Bastidas"
+                    className="h-full w-full object-cover object-[center_20%]"
                   />
                 }
                 badge={<UserFocus size={22} weight="bold" />}
-                name="Product Owner"
-                role="Visión y producto"
+                name="Henry Eduardo Bastidas"
+                role="Product Owner"
                 body="Visión, estrategia y foco en el usuario"
                 footer={
                   <span className="grid size-9 place-items-center rounded-full bg-neutral-900 text-white shadow-sm">
