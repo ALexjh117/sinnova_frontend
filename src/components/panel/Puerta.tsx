@@ -115,8 +115,23 @@ function payload(codigo: Simbolo) {
   return puntaje(desdeTexto) > puntaje(desdeBytes) ? desdeTexto : desdeBytes
 }
 
+function pareceSerialReverso(texto: string) {
+  const compact = texto
+    .toUpperCase()
+    .replace(/[–—]/g, '-')
+    .replace(/[^A-Z0-9-]/g, '')
+  return /^[PAR]-?\d/.test(compact) && /[MF]-?\d{6,12}-?(?:19|20)\d{6}/.test(compact)
+}
+
 function esLecturaUtil(texto: string) {
-  if (texto.includes('PubDSK_') || texto.includes('<<') || texto.toUpperCase().includes('ICCOL')) return true
+  if (
+    texto.includes('PubDSK_') ||
+    texto.includes('<<') ||
+    texto.toUpperCase().includes('ICCOL') ||
+    pareceSerialReverso(texto)
+  ) {
+    return true
+  }
   let raros = 0
   for (const ch of texto) {
     const code = ch.charCodeAt(0)
@@ -153,8 +168,29 @@ function diagnosticarOcr(raw: string) {
     len: pegado.length,
     iccol: /ICCO[LI1]|I<CO[LI1]/.test(pegado),
     flechas: pegado.includes('<<'),
+    serial: pareceSerialReverso(raw),
     lineas: raw.split(/\r?\n/).filter((l) => l.replace(/[^A-Z0-9<]/gi, '').length >= 18).length,
   }
+}
+
+function extraerSerialReverso(raw: string) {
+  const upper = raw.toUpperCase().replace(/[–—]/g, '-')
+  const candidatos = [
+    upper.replace(/\s+/g, ' ').trim(),
+    ...upper
+      .split(/\r?\n/)
+      .map((linea) => linea.trim())
+      .filter(Boolean),
+  ]
+
+  for (const candidato of candidatos) {
+    const compact = candidato.replace(/[^A-Z0-9-]/g, '')
+    const match = compact.match(/([PAR])-?(\d{4,12})-?(\d{4,12})-?([MF])-?(\d{6,12})-?((?:19|20)\d{6})/)
+    if (match) {
+      return `${match[1]}-${match[2]}-${match[3]}-${match[4]}-${match[5]}-${match[6]}`
+    }
+  }
+  return null
 }
 
 function extraerCedula(raw: string) {
@@ -175,6 +211,9 @@ function extraerCedula(raw: string) {
       return bloque.slice(0, 2000)
     }
   }
+
+  const serial = extraerSerialReverso(raw)
+  if (serial) return serial
 
   const compacto = pegado.replace(/\n/g, '')
   const linea1 = compacto.match(/I[C<]COL([0-9O]{6,9})/)
@@ -209,6 +248,7 @@ function convieneIgnorar(codigo: CodigoLeido) {
   const texto = codigo.contenido.trim()
   if (!texto) return true
   if (texto.includes('PubDSK_') || texto.includes('<<') || /ICCOL|I<COL/i.test(texto)) return false
+  if (pareceSerialReverso(texto)) return false
   if (/^(?:CC|CE|PA|PPT|TI)?[\s:.\-]*\d{6,20}$/i.test(texto)) return false
   if (/^\d{6,12}\|/.test(texto)) return false
 
@@ -320,6 +360,32 @@ function bandaMrz(
   return mrzLienzo
 }
 
+/** Franja inferior del reverso: línea P-/A-/R- bajo el PDF417 de la cédula amarilla. */
+function bandaSerial(
+  origen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
+  maximo: number,
+  duro = true,
+) {
+  const ancho = origen.videoWidth || origen.width || 1
+  const alto = origen.videoHeight || origen.height || 1
+  const recorteX = Math.round(ancho * 0.03)
+  const recorteY = Math.round(alto * 0.72)
+  const recorteAncho = Math.max(1, Math.round(ancho * 0.94))
+  const recorteAlto = Math.max(1, Math.round(alto * 0.24))
+  const escala = Math.min(3.2, Math.max(1.6, maximo / recorteAncho))
+  const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
+  const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
+  mrzLienzo.width = destinoAncho
+  mrzLienzo.height = destinoAlto
+  const ctx = mrzLienzo.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return mrzLienzo
+  ctx.filter = duro ? 'none' : 'contrast(1.4) brightness(1.1)'
+  ctx.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
+  ctx.filter = 'none'
+  if (duro) binarizar(ctx, destinoAncho, destinoAlto, -8)
+  return mrzLienzo
+}
+
 function cuadro(
   origen: CanvasImageSource & {
     videoWidth?: number
@@ -346,6 +412,7 @@ function puntaje(formato: string, texto: string) {
   if (texto.includes('PubDSK_')) return 100
   const upper = texto.toUpperCase()
   if (upper.includes('ICCOL') || texto.includes('<<')) return 90
+  if (pareceSerialReverso(texto)) return 85
   if (formato.toUpperCase().includes('PDF417')) return 70
   if (formato.toUpperCase().includes('QR')) return 60
   return 50
@@ -419,7 +486,7 @@ async function prepararOcr() {
   const worker = await createWorker('eng')
   await worker.setParameters({
     tessedit_pageseg_mode: '6' as never,
-    tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<',
+    tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<-',
   })
   return worker
 }
@@ -638,15 +705,42 @@ export function Puerta({
       anotar(
         extraido
           ? `OK ${extraido.slice(0, 80)}`
-          : `fail len=${diag.len} iccol=${diag.iccol} <<=${diag.flechas} lineas=${diag.lineas} | ${diag.chars || '(vacío)'}`,
+          : `fail len=${diag.len} iccol=${diag.iccol} <<=${diag.flechas} serial=${diag.serial} lineas=${diag.lineas} | ${diag.chars || '(vacío)'}`,
       )
       return extraido
+    }
+
+    async function leerSerialReverso(
+      imagen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
+    ) {
+      const listo = await asegurarOcr()
+      if (!listo || !worker) {
+        anotar('OCR serial: sin worker')
+        return null
+      }
+      for (const lienzo of [bandaSerial(imagen, 2200, true), bandaSerial(imagen, 2200, false), contraste(imagen, 1800)]) {
+        const reconocimiento = await worker.recognize(lienzo)
+        const crudo = reconocimiento.data.text ?? ''
+        const extraido = extraerSerialReverso(crudo) ?? extraerCedula(crudo)
+        const diag = diagnosticarOcr(crudo)
+        anotar(
+          extraido
+            ? `OK serial ${extraido.slice(0, 80)}`
+            : `fail serial len=${diag.len} serial=${diag.serial} | ${diag.chars || '(vacío)'}`,
+        )
+        if (extraido && pareceSerialReverso(extraido)) {
+          return { formato: 'SERIAL_REVERSO', contenido: limpiarContenido('DESCONOCIDO', extraido) }
+        }
+      }
+      return null
     }
 
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
       if (modoRef.current === 'vieja') {
         const hallado = await buscarCodigo(imagen, 4)
-        return hallado.codigo
+        if (hallado.codigo) return hallado.codigo
+        decir('Código borroso. Leyendo la línea de abajo…')
+        return await leerSerialReverso(imagen)
       }
       const listo = await asegurarOcr()
       if (!listo || !worker) {
@@ -668,7 +762,10 @@ export function Puerta({
             ? `OK foto ${extraido.slice(0, 80)}`
             : `fail foto len=${diag.len} iccol=${diag.iccol} <<=${diag.flechas} | ${diag.chars || '(vacío)'}`,
         )
-        if (extraido) return { formato: 'MRZ', contenido: limpiarContenido('MRZ', extraido) }
+        if (extraido) {
+          const formato = pareceSerialReverso(extraido) ? 'SERIAL_REVERSO' : 'MRZ'
+          return { formato, contenido: limpiarContenido(formato === 'MRZ' ? 'MRZ' : 'DESCONOCIDO', extraido) }
+        }
       }
       return null
     }
@@ -749,6 +846,25 @@ export function Puerta({
             if (pausa != null) {
               espera = pausa
               return
+            }
+          } else if (Date.now() - inicio.valor > 4500 && pasada % 5 === 0) {
+            void asegurarOcr()
+            if (estadoOcr === 'listo') {
+              decir('Sin PDF417. Leyendo la línea bajo el código…')
+              const serial = await leerSerialReverso(video)
+              if (!activo || !seguir.valor) return
+              if (serial) {
+                decir('Línea leída. Guardando…')
+                const pausa = await registrarResultado(serial)
+                if (pausa != null) {
+                  espera = pausa
+                  return
+                }
+              }
+            }
+            if (!avisoLento) {
+              avisoLento = true
+              decir('Centra el código o la línea de abajo. Si es cédula nueva, cambia a “Cédula nueva”.')
             }
           } else if (!avisoLento && Date.now() - inicio.valor > 7000) {
             avisoLento = true
