@@ -37,10 +37,28 @@ export function extraerSerialReverso(raw: string) {
   }
 
   const pegado = upper.replace(/[^A-Z0-9]/g, '')
+  const conFecha = pegado.match(/([PAR])\d{4,12}\d{4,12}([MF])(\d{6,12})((?:19|20)\d{6})/)
+  if (conFecha) {
+    return `${conFecha[1]}-0000-0000-${conFecha[2]}-${conFecha[3]}-${conFecha[4]}`
+  }
+
   const cola = pegado.match(/([MF])(\d{6,12})((?:19|20)\d{6})/)
   if (!cola) return null
   if (!/[PAR]/.test(pegado) && pegado.length < 18) return null
   return `P-0000-0000-${cola[1]}-${cola[2]}-${cola[3]}`
+}
+
+/** OCR a veces corta el NUIP (ej. M-1065). Devuelve el prefijo para completar a mano. */
+export function extraerPrefijoDocumento(raw: string) {
+  const upper = String(raw ?? '').toUpperCase()
+  const pegado = upper.replace(/[^A-Z0-9]/g, '')
+  const m =
+    pegado.match(/P\d{5,}\d{5,}M(\d{3,11})/) ||
+    upper.replace(/[^A-Z0-9-]/g, '').match(/P-?\d+-?\d+-?M-?(\d{3,11})/)
+  if (!m?.[1]) return null
+  const digitos = m[1].replace(/\D/g, '')
+  if (digitos.length < 3 || digitos.length > 11) return null
+  return digitos
 }
 
 export function numeroDesdeLectura(lectura: string) {

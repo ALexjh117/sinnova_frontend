@@ -280,9 +280,20 @@ export default function Asistencia() {
           setManualOpen(false)
           setError('El código fue leído, pero no se encontró un usuario asociado.')
         }}
-        onManual={() => {
+        onManual={(prefijo) => {
           setPuertaAbierta(false)
           setManualOpen(true)
+          if (prefijo) {
+            setManual((actual) => ({
+              ...actual,
+              numeroDocumento: prefijo,
+            }))
+            setError(
+              `La foto no alcanzó a leer el PDF417. Completa la cédula (va después de la M bajo el código). Empezó por ${prefijo}…`,
+            )
+          } else {
+            setError('La foto no pudo leer el código. Escribe el número de cédula del afiliado.')
+          }
         }}
         onEntrada={(asistencia) => {
           setUltima(asistencia)

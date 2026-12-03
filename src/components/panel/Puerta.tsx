@@ -4,6 +4,7 @@ import { createWorker, type Worker } from 'tesseract.js'
 import { GhostButton, PrimaryButton } from '@/components/panel/ui'
 import { ApiError, api, errorMessage } from '@/lib/api'
 import {
+  extraerPrefijoDocumento,
   extraerSerialReverso,
   numeroDesdeLectura,
   pareceSerialReverso,
@@ -501,7 +502,40 @@ async function buscarCodigo(
   return { codigo: null, vioBasura: rapido.vioBasura }
 }
 
-/** Escaneo fuerte para foto/captura: varias zonas y binarizadores. */
+async function detectarPdf417Nativo(
+  origen: CanvasImageSource,
+  anotar: (texto: string) => void,
+): Promise<CodigoLeido | null> {
+  const Detector = (
+    window as Window & {
+      BarcodeDetector?: new (opts?: { formats: string[] }) => {
+        detect: (source: CanvasImageSource) => Promise<Array<{ rawValue?: string; format?: string }>>
+      }
+    }
+  ).BarcodeDetector
+  if (!Detector) {
+    anotar('BarcodeDetector: no disponible')
+    return null
+  }
+  try {
+    const detector = new Detector({ formats: ['pdf417'] })
+    const codes = await detector.detect(origen)
+    anotar(`BarcodeDetector hits=${codes.length}`)
+    for (const code of codes) {
+      const crudo = code.rawValue ?? ''
+      if (!crudo) continue
+      const texto = limpiarContenido('PDF417', crudo)
+      if (!esLecturaUtil(texto) || convieneIgnorar({ formato: 'PDF417', contenido: texto })) continue
+      anotar(`OK nativo ${texto.replace(/\0/g, ' ').trim().slice(0, 40)}`)
+      return { formato: 'PDF417', contenido: texto }
+    }
+  } catch (error) {
+    anotar(`BarcodeDetector error: ${error instanceof Error ? error.message : 'falló'}`)
+  }
+  return null
+}
+
+/** Escaneo fuerte para foto/captura: nativo + varias zonas zxing. */
 async function buscarPdf417Foto(
   origen: CanvasImageSource & {
     videoWidth?: number
@@ -513,6 +547,9 @@ async function buscarPdf417Foto(
   },
   anotar: (texto: string) => void,
 ) {
+  const nativo = await detectarPdf417Nativo(origen, anotar)
+  if (nativo) return nativo
+
   const intentos: Array<{
     nombre: string
     canvas: HTMLCanvasElement
@@ -585,7 +622,7 @@ export function Puerta({
   onEntrada: (asistencia: Asistencia) => void
   onEstado: (mensaje: string, error: boolean) => void
   onCerrar: () => void
-  onManual: () => void
+  onManual: (prefijoDocumento?: string) => void
   onSinUsuario: (lectura: { formato: string; contenido: string; visible: string }) => void
 }) {
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -600,6 +637,7 @@ export function Puerta({
   const entradaRef = useRef(onEntrada)
   const estadoRef = useRef(onEstado)
   const sinUsuarioRef = useRef(onSinUsuario)
+  const manualRef = useRef(onManual)
   const ocupado = useRef(false)
   const pausaHasta = useRef(0)
   const [fotoPendiente, setFotoPendiente] = useState(false)
@@ -618,6 +656,7 @@ export function Puerta({
   entradaRef.current = onEntrada
   estadoRef.current = onEstado
   sinUsuarioRef.current = onSinUsuario
+  manualRef.current = onManual
   modoRef.current = modo
 
   useEffect(() => {
@@ -809,6 +848,17 @@ export function Puerta({
       return null
     }
 
+    async function pedirNumeroManual(prefijo?: string | null, motivo?: string) {
+      const texto =
+        motivo ??
+        (prefijo
+          ? `Leí parcial (${prefijo}…). Completa el número de cédula.`
+          : 'Esta foto no deja leer el PDF417. Escribe el número (está bajo el código, después de la M).')
+      decir(texto, 'aviso')
+      anotar(texto)
+      window.setTimeout(() => manualRef.current(prefijo || undefined), 350)
+    }
+
     async function leerImagen(imagen: CanvasImageSource & { width: number; height: number }) {
       if (modoRef.current === 'vieja') {
         decir('Escaneando foto del PDF417…')
@@ -816,8 +866,25 @@ export function Puerta({
         if (pdf) return pdf
         decir('Sin PDF417. Probando línea de abajo…')
         const serial = await leerSerialReverso(imagen)
-        if (!serial) decir('No se leyó en la foto. Más luz, sin reflejo, o escribe el número.', 'aviso')
-        return serial
+        if (serial) return serial
+
+        // Último recurso: OCR completo para prefijo M-xxxxx y pasar a escritura manual.
+        const listo = await asegurarOcr('Preparando lectura de respaldo…')
+        let prefijo: string | null = null
+        let crudo = ''
+        if (listo && worker) {
+          await configurarOcr(worker, 'mrz')
+          const reconocimiento = await worker.recognize(contraste(imagen, 1600))
+          crudo = reconocimiento.data.text ?? ''
+          prefijo = extraerPrefijoDocumento(crudo)
+          const serialFull = extraerSerialReverso(crudo)
+          anotar(`OCR full prefijo=${prefijo ?? '-'} | ${crudo.replace(/\s+/g, ' ').trim().slice(0, 80)}`)
+          if (serialFull) {
+            return { formato: 'SERIAL_REVERSO', contenido: limpiarContenido('DESCONOCIDO', serialFull) }
+          }
+        }
+        await pedirNumeroManual(prefijo)
+        return null
       }
       const listo = await asegurarOcr()
       if (!listo || !worker) {
@@ -1330,7 +1397,7 @@ export function Puerta({
           >
             Subir foto
           </GhostButton>
-          <GhostButton type="button" onClick={onManual}>
+          <GhostButton type="button" onClick={() => onManual()}>
             Escribir número
           </GhostButton>
         </div>
