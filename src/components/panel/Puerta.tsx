@@ -489,7 +489,7 @@ async function buscarCodigo(
   }
 
   if (pasada % 5 === 0) {
-    const completo = await leerCodigo(cuadro(origen, 1400), FORMATOS_RAPIDOS, true)
+    const completo = await leerCodigo(cuadro(origen, 1400), FORMATOS, true)
     return completo
   }
 
