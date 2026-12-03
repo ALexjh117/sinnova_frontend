@@ -3,6 +3,11 @@ import { Camera, CameraRotate, Flashlight, Scan, X } from '@phosphor-icons/react
 import { createWorker, type Worker } from 'tesseract.js'
 import { GhostButton, PrimaryButton } from '@/components/panel/ui'
 import { ApiError, api, errorMessage } from '@/lib/api'
+import {
+  extraerSerialReverso,
+  numeroDesdeLectura,
+  pareceSerialReverso,
+} from '@/lib/cedula_serial'
 import type { Asistencia, Data } from '@/types/account'
 
 type Simbolo = { format?: string; bytes?: Uint8Array; text?: string }
@@ -115,14 +120,6 @@ function payload(codigo: Simbolo) {
   return puntaje(desdeTexto) > puntaje(desdeBytes) ? desdeTexto : desdeBytes
 }
 
-function pareceSerialReverso(texto: string) {
-  const compact = texto
-    .toUpperCase()
-    .replace(/[–—]/g, '-')
-    .replace(/[^A-Z0-9-]/g, '')
-  return /^[PAR]-?\d/.test(compact) && /[MF]-?\d{6,12}-?(?:19|20)\d{6}/.test(compact)
-}
-
 function esLecturaUtil(texto: string) {
   if (
     texto.includes('PubDSK_') ||
@@ -171,26 +168,6 @@ function diagnosticarOcr(raw: string) {
     serial: pareceSerialReverso(raw),
     lineas: raw.split(/\r?\n/).filter((l) => l.replace(/[^A-Z0-9<]/gi, '').length >= 18).length,
   }
-}
-
-function extraerSerialReverso(raw: string) {
-  const upper = raw.toUpperCase().replace(/[–—]/g, '-')
-  const candidatos = [
-    upper.replace(/\s+/g, ' ').trim(),
-    ...upper
-      .split(/\r?\n/)
-      .map((linea) => linea.trim())
-      .filter(Boolean),
-  ]
-
-  for (const candidato of candidatos) {
-    const compact = candidato.replace(/[^A-Z0-9-]/g, '')
-    const match = compact.match(/([PAR])-?(\d{4,12})-?(\d{4,12})-?([MF])-?(\d{6,12})-?((?:19|20)\d{6})/)
-    if (match) {
-      return `${match[1]}-${match[2]}-${match[3]}-${match[4]}-${match[5]}-${match[6]}`
-    }
-  }
-  return null
 }
 
 function extraerCedula(raw: string) {
@@ -275,11 +252,6 @@ function convieneIgnorar(codigo: CodigoLeido) {
   return true
 }
 
-function numeroDe(lectura: string) {
-  const pipe = lectura.match(/^(\d{6,12})\|/)
-  return pipe?.[1] ?? null
-}
-
 const ocrLienzo = document.createElement('canvas')
 const mrzLienzo = document.createElement('canvas')
 
@@ -360,26 +332,27 @@ function bandaMrz(
   return mrzLienzo
 }
 
-/** Franja inferior del reverso: línea P-/A-/R- bajo el PDF417 de la cédula amarilla. */
+/** Franja del reverso para la línea P-/A-/R- bajo el PDF417. */
 function bandaSerial(
   origen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
   maximo: number,
+  franja: 'baja' | 'media' | 'ancha' = 'baja',
   duro = true,
 ) {
   const ancho = origen.videoWidth || origen.width || 1
   const alto = origen.videoHeight || origen.height || 1
-  const recorteX = Math.round(ancho * 0.03)
-  const recorteY = Math.round(alto * 0.72)
-  const recorteAncho = Math.max(1, Math.round(ancho * 0.94))
-  const recorteAlto = Math.max(1, Math.round(alto * 0.24))
-  const escala = Math.min(3.2, Math.max(1.6, maximo / recorteAncho))
+  const recorteX = Math.round(ancho * 0.02)
+  const recorteY = Math.round(alto * (franja === 'baja' ? 0.68 : franja === 'media' ? 0.55 : 0.45))
+  const recorteAncho = Math.max(1, Math.round(ancho * 0.96))
+  const recorteAlto = Math.max(1, Math.round(alto * (franja === 'ancha' ? 0.48 : 0.28)))
+  const escala = Math.min(3.4, Math.max(1.8, maximo / recorteAncho))
   const destinoAncho = Math.max(1, Math.round(recorteAncho * escala))
   const destinoAlto = Math.max(1, Math.round(recorteAlto * escala))
   mrzLienzo.width = destinoAncho
   mrzLienzo.height = destinoAlto
   const ctx = mrzLienzo.getContext('2d', { willReadFrequently: true })
   if (!ctx) return mrzLienzo
-  ctx.filter = duro ? 'none' : 'contrast(1.4) brightness(1.1)'
+  ctx.filter = duro ? 'none' : 'contrast(1.45) brightness(1.12)'
   ctx.drawImage(origen, recorteX, recorteY, recorteAncho, recorteAlto, 0, 0, destinoAncho, destinoAlto)
   ctx.filter = 'none'
   if (duro) binarizar(ctx, destinoAncho, destinoAlto, -8)
@@ -580,6 +553,7 @@ export function Puerta({
     const enviadas = new Set<string>()
     const omitidas = new Set<string>()
     let proximaMrz = 0
+    let proximaSerial = 0
     let pasada = 0
     const inicio = { valor: Date.now() }
     const seguir = { valor: true }
@@ -597,7 +571,7 @@ export function Puerta({
 
     async function registrar(lectura: CodigoLeido, enVivo: boolean) {
       const lecturaCruda = limpiarContenido(lectura.formato, lectura.contenido)
-      const numero = numeroDe(lecturaCruda)
+      const numero = numeroDesdeLectura(lecturaCruda)
       const firma = `${lectura.formato}:${numero ?? lecturaCruda.replace(/\0/g, '').slice(0, 180)}`
       if (enviadas.has(firma) || (numero && vistos.current.has(numero))) {
         decir('Esa persona ya ingresó. Siguiente código.', 'aviso')
@@ -661,14 +635,14 @@ export function Puerta({
       }
     }
 
-    function asegurarOcr() {
+    function asegurarOcr(aviso = 'Preparando lector de texto…') {
       if (worker) {
         estadoOcr = 'listo'
         return Promise.resolve(worker)
       }
       if (!ocrPendiente) {
         estadoOcr = 'cargando'
-        decir('Preparando lector de cédula nueva…')
+        decir(aviso)
         anotar('OCR: cargando tesseract…')
         ocrPendiente = prepararOcr()
           .then((creado) => {
@@ -713,12 +687,18 @@ export function Puerta({
     async function leerSerialReverso(
       imagen: CanvasImageSource & { width?: number; height?: number; videoWidth?: number; videoHeight?: number },
     ) {
-      const listo = await asegurarOcr()
+      const listo = await asegurarOcr('Preparando lectura de la línea bajo el código…')
       if (!listo || !worker) {
         anotar('OCR serial: sin worker')
         return null
       }
-      for (const lienzo of [bandaSerial(imagen, 2200, true), bandaSerial(imagen, 2200, false), contraste(imagen, 1800)]) {
+      for (const lienzo of [
+        bandaSerial(imagen, 2400, 'baja', true),
+        bandaSerial(imagen, 2400, 'media', true),
+        bandaSerial(imagen, 2400, 'ancha', false),
+        bandaSerial(imagen, 2400, 'baja', false),
+        contraste(imagen, 1800),
+      ]) {
         const reconocimiento = await worker.recognize(lienzo)
         const crudo = reconocimiento.data.text ?? ''
         const extraido = extraerSerialReverso(crudo) ?? extraerCedula(crudo)
@@ -728,8 +708,11 @@ export function Puerta({
             ? `OK serial ${extraido.slice(0, 80)}`
             : `fail serial len=${diag.len} serial=${diag.serial} | ${diag.chars || '(vacío)'}`,
         )
-        if (extraido && pareceSerialReverso(extraido)) {
-          return { formato: 'SERIAL_REVERSO', contenido: limpiarContenido('DESCONOCIDO', extraido) }
+        if (extraido && (pareceSerialReverso(extraido) || numeroDesdeLectura(extraido))) {
+          const contenido = pareceSerialReverso(extraido)
+            ? extraido
+            : (extraerSerialReverso(extraido) ?? extraido)
+          return { formato: 'SERIAL_REVERSO', contenido: limpiarContenido('DESCONOCIDO', contenido) }
         }
       }
       return null
@@ -740,7 +723,9 @@ export function Puerta({
         const hallado = await buscarCodigo(imagen, 4)
         if (hallado.codigo) return hallado.codigo
         decir('Código borroso. Leyendo la línea de abajo…')
-        return await leerSerialReverso(imagen)
+        const serial = await leerSerialReverso(imagen)
+        if (!serial) decir('No leí la línea. Acerca el texto bajo el código, sin reflejo.', 'aviso')
+        return serial
       }
       const listo = await asegurarOcr()
       if (!listo || !worker) {
@@ -776,13 +761,20 @@ export function Puerta({
         resultado === 'ok' ||
         resultado === 'repetida' ||
         resultado === 'sin_usuario' ||
+        resultado === 'no_afiliado' ||
         resultado === 'omitida' ||
         resultado === 'borrosa'
       ) {
         inicio.valor = Date.now()
-        avisoLento = false
+        if (resultado === 'ok') avisoLento = false
         const pausa =
-          resultado === 'sin_usuario' ? 1600 : resultado === 'borrosa' ? 500 : resultado === 'omitida' ? 400 : 700
+          resultado === 'sin_usuario' || resultado === 'no_afiliado'
+            ? 1800
+            : resultado === 'borrosa'
+              ? 500
+              : resultado === 'omitida'
+                ? 400
+                : 700
         pausaHasta.current = Date.now() + pausa
         return pausa
       }
@@ -847,10 +839,15 @@ export function Puerta({
               espera = pausa
               return
             }
-          } else if (Date.now() - inicio.valor > 4500 && pasada % 5 === 0) {
-            void asegurarOcr()
-            if (estadoOcr === 'listo') {
-              decir('Sin PDF417. Leyendo la línea bajo el código…')
+          } else if (Date.now() - inicio.valor > 3500 && Date.now() >= proximaSerial) {
+            proximaSerial = Date.now() + 2800
+            decir('Sin PDF417. Leyendo la línea bajo el código…')
+            const listo = await asegurarOcr('Preparando lectura de la línea bajo el código…')
+            if (!activo || !seguir.valor) return
+            if (!listo) {
+              decir('No cargó el lector de texto. Usa “Tomar foto” o escribe el número.', 'aviso')
+              espera = 1200
+            } else {
               const serial = await leerSerialReverso(video)
               if (!activo || !seguir.valor) return
               if (serial) {
@@ -860,15 +857,14 @@ export function Puerta({
                   espera = pausa
                   return
                 }
+              } else {
+                decir('No leí la línea. Acerca el texto bajo el código o toma foto.', 'aviso')
+                espera = 900
               }
-            }
-            if (!avisoLento) {
-              avisoLento = true
-              decir('Centra el código o la línea de abajo. Si es cédula nueva, cambia a “Cédula nueva”.')
             }
           } else if (!avisoLento && Date.now() - inicio.valor > 7000) {
             avisoLento = true
-            decir('Centra el código de barras. Si es cédula nueva, cambia a “Cédula nueva”.')
+            decir('Centra el código o la línea de abajo. Si es cédula nueva, cambia a “Nueva”.')
           }
         } else {
           // Modo cédula nueva: solo MRZ. Sin ZXing, para no trabarse con el QR cifrado.
@@ -995,8 +991,10 @@ export function Puerta({
         decir(
           modoRef.current === 'nueva'
             ? 'Modo cédula nueva: acerca las 3 líneas al recuadro.'
-            : 'Modo cédula vieja: centra el código de barras.',
+            : 'Modo cédula vieja: centra el código o la línea de abajo.',
         )
+        if (modoRef.current === 'nueva') void asegurarOcr()
+        else void asegurarOcr('Preparando respaldo de lectura…')
         programar(60)
       } catch (cause) {
         if (activo) {
@@ -1175,7 +1173,7 @@ export function Puerta({
             </p>
           )}
         </div>
-        {modo === 'nueva' && logOcr && (
+        {logOcr && (
           <pre className="max-h-20 overflow-auto rounded-xl bg-black/80 px-3 py-2 text-left text-[11px] leading-snug break-all text-emerald-300">
             {logOcr}
           </pre>
